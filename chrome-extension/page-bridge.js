@@ -28,6 +28,77 @@
   let currentSettings = null;
   let dtFilterRegistered = false;
   let pendingPageChange = false;
+  let reRefreshCleanupTimer = null;
+  let reRefreshSeq = 0;
+  let reRefreshActiveJq = null;
+  let reRefreshActiveHandler = null;
+
+  function disarmPostRefreshNotify() {
+    if (reRefreshCleanupTimer) {
+      clearTimeout(reRefreshCleanupTimer);
+      reRefreshCleanupTimer = null;
+    }
+    if (reRefreshActiveJq && reRefreshActiveHandler && typeof reRefreshActiveJq.off === 'function') {
+      try {
+        reRefreshActiveJq.off('ajaxStop', reRefreshActiveHandler);
+      } catch (_e) {}
+    }
+    reRefreshActiveJq = null;
+    reRefreshActiveHandler = null;
+  }
+
+  function armPostRefreshNotify(hid) {
+    const jqRef =
+      typeof window.jQuery === 'function'
+        ? window.jQuery
+        : typeof window.$ === 'function'
+        ? window.$
+        : null;
+    disarmPostRefreshNotify();
+    const mySeq = ++reRefreshSeq;
+    if (!jqRef) return;
+    let docJq = null;
+    try {
+      docJq = jqRef(document);
+    } catch (_e) {
+      return;
+    }
+    if (!docJq || typeof docJq.on !== 'function') return;
+    const onStop = () => {
+      if (mySeq !== reRefreshSeq) return;
+      reRefreshSeq++;
+      disarmPostRefreshNotify();
+      setTimeout(() => {
+        document.dispatchEvent(
+          new CustomEvent('p3h:re:refreshed', {
+            detail: JSON.stringify({ headId: String(hid || '') }),
+          })
+        );
+      }, 0);
+    };
+    try {
+      docJq.on('ajaxStop', onStop);
+      reRefreshActiveJq = docJq;
+      reRefreshActiveHandler = onStop;
+    } catch (_e) {
+      return;
+    }
+    reRefreshCleanupTimer = setTimeout(() => {
+      if (mySeq !== reRefreshSeq) return;
+      reRefreshSeq++;
+      disarmPostRefreshNotify();
+    }, 8000);
+  }
+
+  function runWithPostRefreshNotify(hid, fn) {
+    armPostRefreshNotify(hid);
+    try {
+      fn();
+    } catch (err) {
+      disarmPostRefreshNotify();
+      throw err;
+    }
+  }
   const filterState = {
     active: false,
     visibleSet: null,
@@ -368,25 +439,31 @@
           typeof window.re_change_heading === 'function' &&
           document.getElementById('headorderNo' + rawHeadId)
         ) {
-          window.re_change_heading(rawHeadId);
+          runWithPostRefreshNotify(rawHeadId, () => {
+            window.re_change_heading(rawHeadId);
+          });
           return { refreshed: true, method: 're_change_heading', headId: rawHeadId };
         }
         if (rawHeadId && typeof window.call_left_spec_list === 'function') {
-          window.call_left_spec_list(rawHeadId, lastHeadSpecId);
-          if (
-            !formOpen &&
-            String(window.SELTAB || '').trim() === 'AM' &&
-            window.SELITEM !== undefined &&
-            window.SELITEM !== null &&
-            String(window.SELITEM).trim() !== '' &&
-            typeof window.re_to_be_executed === 'function'
-          ) {
-            window.re_to_be_executed(String(window.SELITEM).trim());
-          }
+          runWithPostRefreshNotify(rawHeadId, () => {
+            window.call_left_spec_list(rawHeadId, lastHeadSpecId);
+            if (
+              !formOpen &&
+              String(window.SELTAB || '').trim() === 'AM' &&
+              window.SELITEM !== undefined &&
+              window.SELITEM !== null &&
+              String(window.SELITEM).trim() !== '' &&
+              typeof window.re_to_be_executed === 'function'
+            ) {
+              window.re_to_be_executed(String(window.SELITEM).trim());
+            }
+          });
           return { refreshed: true, method: 'call_left_spec_list', headId: rawHeadId };
         }
         if (rawHeadId && typeof window.revised_estimation_grand_total === 'function') {
-          window.revised_estimation_grand_total(rawHeadId);
+          runWithPostRefreshNotify(rawHeadId, () => {
+            window.revised_estimation_grand_total(rawHeadId);
+          });
           return { refreshed: true, method: 'revised_estimation_grand_total', headId: rawHeadId };
         }
         return { refreshed: false, method: 'none', headId: rawHeadId };
@@ -414,13 +491,38 @@
           };
         }
 
-        const readSpecTableSignature = () => {
-          const cur = window.CURHEADID !== undefined && window.CURHEADID !== null ? String(window.CURHEADID).trim() : '';
-          const activeLink = document.querySelector('.pt-left-est .pt-number-scroll a.active');
-          const activeOc = activeLink && typeof activeLink.getAttribute === 'function' ? String(activeLink.getAttribute('onclick') || '') : '';
-          const specRows = document.querySelectorAll ? document.querySelectorAll('#pt-specifications tr') : [];
-          const firstAttr = specRows && specRows[0] && specRows[0].getAttribute ? String(specRows[0].getAttribute('id') || '') : '';
-          return `${cur}|${activeOc}|${specRows ? specRows.length : 0}|${firstAttr}`;
+        const readSpecTableBodySignature = () => {
+          const specRows = document.querySelectorAll
+            ? document.querySelectorAll('#pt-specifications tr')
+            : [];
+          const len = specRows ? specRows.length : 0;
+          const firstRow = len > 0 ? specRows[0] : null;
+          const lastRow = len > 0 ? specRows[len - 1] : null;
+          const firstId =
+            firstRow && typeof firstRow.getAttribute === 'function'
+              ? String(firstRow.getAttribute('id') || '')
+              : firstRow && firstRow.id
+              ? String(firstRow.id)
+              : '';
+          const lastId =
+            lastRow && typeof lastRow.getAttribute === 'function'
+              ? String(lastRow.getAttribute('id') || '')
+              : lastRow && lastRow.id
+              ? String(lastRow.id)
+              : '';
+          const bottomRow = document.querySelector
+            ? document.querySelector('#pt-specifications tr.pt-sp-bottom')
+            : null;
+          const bottomText = bottomRow
+            ? cleanSingleLine(bottomRow.textContent || bottomRow.innerText || '').slice(0, 120)
+            : '';
+          const headingEl = document.querySelector
+            ? document.querySelector('#pt-specifications tr.current-specification .sp-heading')
+            : null;
+          const headingText = headingEl
+            ? cleanSingleLine(headingEl.textContent || headingEl.innerText || '')
+            : '';
+          return `${len}|${firstId}|${lastId}|${bottomText}|${headingText}`;
         };
 
         const activeLinkMatches = (hid) => {
@@ -431,7 +533,7 @@
           return Boolean(m && m[1] === hid);
         };
 
-        const prevSig = readSpecTableSignature();
+        const prevBodySig = readSpecTableBodySignature();
         window.re_change_heading(targetId);
 
         return new Promise((resolve) => {
@@ -439,7 +541,10 @@
           let ajaxIdleAt = 0;
           let settled = false;
           let pollTimer = null;
+          let settleTimer = null;
           let jq = null;
+          let sawAjaxActivity = false;
+          let onAjaxSend = null;
           let onAjaxStop = null;
 
           const cleanup = () => {
@@ -447,9 +552,14 @@
               clearInterval(pollTimer);
               pollTimer = null;
             }
-            if (jq && onAjaxStop && typeof jq === 'function') {
+            if (settleTimer) {
+              clearTimeout(settleTimer);
+              settleTimer = null;
+            }
+            if (jq && typeof jq === 'function') {
               try {
-                jq(document).off('ajaxStop', onAjaxStop);
+                if (onAjaxSend) jq(document).off('ajaxSend', onAjaxSend);
+                if (onAjaxStop) jq(document).off('ajaxStop', onAjaxStop);
               } catch (_e) {}
             }
           };
@@ -470,9 +580,24 @@
 
           if (typeof window.jQuery === 'function') {
             jq = window.jQuery;
-            onAjaxStop = () => {
-              ajaxIdleAt = Date.now();
+            sawAjaxActivity = typeof jq.active === 'number' && jq.active > 0;
+            onAjaxSend = () => {
+              sawAjaxActivity = true;
             };
+            onAjaxStop = () => {
+              sawAjaxActivity = true;
+              ajaxIdleAt = Date.now();
+              if (settleTimer) clearTimeout(settleTimer);
+              settleTimer = setTimeout(() => {
+                settleTimer = null;
+                checkReady();
+              }, 30);
+            };
+            try {
+              jq(document).on('ajaxSend', onAjaxSend);
+            } catch (_e) {
+              onAjaxSend = null;
+            }
             try {
               jq(document).on('ajaxStop', onAjaxStop);
             } catch (_e) {
@@ -488,18 +613,27 @@
                 : '';
             const jqActive = jq && typeof jq.active === 'number' ? jq.active : 0;
             const headMatched = cur === targetId || activeLinkMatches(targetId);
-            const sigChanged = readSpecTableSignature() !== prevSig;
-            const postAjaxSettled = ajaxIdleAt > 0 && Date.now() - ajaxIdleAt >= 150;
-            if (headMatched && jqActive === 0 && (sigChanged || postAjaxSettled || Date.now() - startTs >= 120)) {
+            const tableChanged = readSpecTableBodySignature() !== prevBodySig;
+            const now = Date.now();
+            const elapsed = now - startTs;
+            const waitingPostAjaxWindow = ajaxIdleAt > 0 && now - ajaxIdleAt < 30;
+            const postAjaxSettled = ajaxIdleAt > 0 && now - ajaxIdleAt >= 30;
+            const fallbackElapsedOk = jq ? !sawAjaxActivity && elapsed >= 120 : elapsed >= 50;
+            if (
+              headMatched &&
+              jqActive === 0 &&
+              !waitingPostAjaxWindow &&
+              (tableChanged || postAjaxSettled || fallbackElapsedOk)
+            ) {
               finish();
               return;
             }
-            if (Date.now() - startTs >= 8000) {
+            if (elapsed >= 8000) {
               finish();
             }
           };
 
-          pollTimer = setInterval(checkReady, 50);
+          pollTimer = setInterval(checkReady, 20);
           checkReady();
         });
       }

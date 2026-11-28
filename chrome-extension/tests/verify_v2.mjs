@@ -27,8 +27,16 @@ class MiniElement {
     return this.attrs.value !== undefined ? this.attrs.value : '';
   }
 
+  set value(v) {
+    this.attrs.value = String(v == null ? '' : v);
+  }
+
   get className() {
     return this.attrs.class || '';
+  }
+
+  set className(v) {
+    this.attrs.class = String(v == null ? '' : v);
   }
 
   get childElementCount() {
@@ -54,6 +62,10 @@ class MiniElement {
     return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
   }
 
+  setAttribute(name, val) {
+    this.attrs[String(name).toLowerCase()] = String(val == null ? '' : val);
+  }
+
   hasAttribute(name) {
     return Object.prototype.hasOwnProperty.call(this.attrs, name);
   }
@@ -67,8 +79,68 @@ class MiniElement {
     return out;
   }
 
+  set textContent(v) {
+    const s = String(v == null ? '' : v);
+    this.children = [];
+    this._orderedParts = s ? [s] : [];
+  }
+
   get innerText() {
     return this.textContent;
+  }
+
+  get innerHTML() {
+    const voidTags = new Set(['input', 'br', 'hr', 'img', 'meta', 'link']);
+    const serializeNode = (el) => {
+      const tag = String(el.tagName || '').toLowerCase();
+      const attrPairs = Object.entries(el.attrs || {}).map(
+        ([k, v]) => `${k}="${String(v).replace(/"/g, '&quot;')}"`
+      );
+      const open = attrPairs.length ? `<${tag} ${attrPairs.join(' ')}>` : `<${tag}>`;
+      if (voidTags.has(tag)) return open;
+      return `${open}${el.innerHTML}</${tag}>`;
+    };
+    let out = '';
+    for (const p of this._orderedParts || []) {
+      out += typeof p === 'string' ? p : serializeNode(p);
+    }
+    return out;
+  }
+
+  set innerHTML(html) {
+    const parsed = parseMiniHtml(String(html || ''));
+    this.children = [];
+    this._orderedParts = [];
+    for (const part of parsed._orderedParts || []) {
+      if (typeof part === 'string') {
+        this._orderedParts.push(part);
+      } else if (part && typeof part === 'object') {
+        part.parentElement = this;
+        this.children.push(part);
+        this._orderedParts.push(part);
+      }
+    }
+  }
+
+  appendChild(child) {
+    if (child && typeof child === 'object') {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.push(child);
+      if (!this._orderedParts) this._orderedParts = [];
+      this._orderedParts.push(child);
+    }
+    return child;
+  }
+
+  createElement(tag) {
+    const el = new MiniElement(tag, {}, null);
+    el._orderedParts = [];
+    return el;
+  }
+
+  getElementById(id) {
+    return this.querySelector('#' + String(id || ''));
   }
 
   contains(node) {
@@ -5987,6 +6059,2561 @@ const overlay = require('../overlay.js');
     assert.ok(overlayCssSrc.includes('.p3h-re-sync-overlay'));
     assert.ok(overlayCssSrc.includes('.p3h-re-sync-spinner'));
     assert.ok(overlayCssSrc.includes('.p3h-re-pbar-indeterminate'));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 18. RE Optimistic Patch, Prefetch Spec Snapshot, Abort Restore & Bridge AJAX
+// ---------------------------------------------------------------------------
+{
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { fileURLToPath } = require('node:url');
+  const vm = require('node:vm');
+  const extDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  const makeFreshCache = () => ({
+    byHeadingKey: new Map(),
+    pendingAeByActivityId: new Map(),
+    pendingEntriesAeByActivityId: new Map(),
+    dprTotalsByDprEstId: new Map(),
+  });
+
+  // 18.A restoreReSession onlyEnterReMode & shouldSkipHeadingRestore abort
+  {
+    const make18ADoc = () =>
+      parseMiniHtml(`
+        <div>
+          <input type="hidden" id="estEditId" value="11223344">
+          <div class="pt-left-est">
+            <div class="pt-number-scroll">
+              <a onclick="re_change_heading('101')" class="active"><b class="num">1</b><span class="text">Heading 1</span></a>
+            </div>
+          </div>
+          <div id="pt-slide-right">
+            <ul id="tabs">
+              <li class="pt-tab-right"><a id="updateMeasurementsMbook" onclick="updateREMbookMeasurements('2685432619')">Sync</a></li>
+            </ul>
+          </div>
+        </div>
+      `);
+
+    // 1) Pre-fetch abort: 0 POSTs
+    {
+      const calls = [];
+      const res = await reBatch.fetchReHeadingHelperData({
+        doc: make18ADoc(),
+        bridgeCtx: { curHeadId: '101', headOrderNo: '1', selTab: 'AM', selItem: '999' },
+        shouldAbort: () => true,
+        shouldSkipHeadingRestore: () => true,
+        cache: makeFreshCache(),
+        postForm: async (ep, params) => {
+          calls.push({ ep, params });
+          return '<div>ok</div>';
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.aborted, true);
+      assert.equal(calls.length, 0);
+    }
+
+    // 2) Mid-fetch abort after revised_estimation_basic_details.pro with shouldSkipHeadingRestore: true & restoreCtx.reEstId
+    {
+      const doc2 = make18ADoc();
+      const calls = [];
+      let abortNow = false;
+      const res = await reBatch.fetchReHeadingHelperData({
+        doc: doc2,
+        bridgeCtx: { curHeadId: '101', headOrderNo: '1', selTab: 'AM', selItem: '999' },
+        restoreCtx: { reEstId: '2685432619', headId: '101', headOrderNo: '1', selTab: 'AM', selItem: '999' },
+        shouldAbort: () => abortNow,
+        shouldSkipHeadingRestore: () => true,
+        cache: makeFreshCache(),
+        postForm: async (ep, params) => {
+          calls.push({ ep, params });
+          if (ep === 'revised_estimation_basic_details.pro') {
+            abortNow = true;
+            return '<div>[ PWD/BLDG/EST/93382/2021_17_1_1 ]</div>';
+          }
+          if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="99887766">';
+          if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+          return '<div>ok</div>';
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.aborted, true);
+      assert.deepEqual(
+        calls.map((c) => c.ep),
+        ['revised_estimation_basic_details.pro', 'revised_estimation.pro']
+      );
+      assert.equal(doc2.getElementById('estEditId').value, '99887766');
+    }
+
+    // 3) Mid-fetch abort with restoreCtx.reEstId === '' and shouldSkipHeadingRestore: true -> 0 restore POSTs
+    {
+      const doc3 = make18ADoc();
+      const calls = [];
+      let abortNow = false;
+      const res = await reBatch.fetchReHeadingHelperData({
+        doc: doc3,
+        bridgeCtx: { curHeadId: '101', headOrderNo: '1', selTab: 'AH', selItem: '' },
+        restoreCtx: { reEstId: '', headId: '101', selTab: 'AH', selItem: '' },
+        shouldAbort: () => abortNow,
+        shouldSkipHeadingRestore: () => true,
+        cache: makeFreshCache(),
+        postForm: async (ep, params) => {
+          calls.push({ ep, params });
+          if (ep === 'revised_estimation_basic_details.pro') {
+            abortNow = true;
+            return '<div>[ PWD/BLDG/EST/93382/2021_17_1_1 ]</div>';
+          }
+          if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="99887766">';
+          if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+          return '<div>ok</div>';
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.aborted, true);
+      assert.deepEqual(
+        calls.map((c) => c.ep),
+        ['revised_estimation_basic_details.pro']
+      );
+    }
+
+    // 4) Mid-fetch abort WITHOUT shouldSkipHeadingRestore -> full restore sequence runs
+    {
+      const doc4 = make18ADoc();
+      const calls = [];
+      let abortNow = false;
+      const res = await reBatch.fetchReHeadingHelperData({
+        doc: doc4,
+        bridgeCtx: { curHeadId: '101', headOrderNo: '1', selTab: 'AM', selItem: '999' },
+        restoreCtx: { reEstId: '2685432619', headId: '101', headOrderNo: '1', selTab: 'AM', selItem: '999' },
+        shouldAbort: () => abortNow,
+        cache: makeFreshCache(),
+        postForm: async (ep, params) => {
+          calls.push({ ep, params });
+          if (ep === 'revised_estimation_basic_details.pro') {
+            abortNow = true;
+            return '<div>[ PWD/BLDG/EST/93382/2021_17_1_1 ]</div>';
+          }
+          if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="99887766">';
+          if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+          return '<div>ok</div>';
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.aborted, true);
+      assert.deepEqual(
+        calls.map((c) => c.ep),
+        [
+          'revised_estimation_basic_details.pro',
+          'revised_estimation.pro',
+          'change_re_heading.pro',
+          'call_to_be_executed.pro',
+        ]
+      );
+    }
+
+    // 5) Direct restoreReSession with { onlyEnterReMode: true }
+    {
+      const doc5a = make18ADoc();
+      const calls5a = [];
+      await reBatch.restoreReSession(
+        { reEstId: '2685432619', headId: '101', headOrderNo: '1', selTab: 'AM', selItem: '999' },
+        async (ep, params) => {
+          calls5a.push({ ep, params });
+          return '<input type="hidden" id="estEditId" value="55667788">';
+        },
+        doc5a,
+        null,
+        { onlyEnterReMode: true }
+      );
+      assert.deepEqual(
+        calls5a.map((c) => c.ep),
+        ['revised_estimation.pro']
+      );
+      assert.equal(doc5a.getElementById('estEditId').value, '55667788');
+
+      const doc5b = make18ADoc();
+      const calls5b = [];
+      await reBatch.restoreReSession(
+        { reEstId: '', headId: '101', headOrderNo: '1', selTab: 'AM', selItem: '999' },
+        async (ep, params) => {
+          calls5b.push({ ep, params });
+          return '<div>ok</div>';
+        },
+        doc5b,
+        null,
+        { onlyEnterReMode: true }
+      );
+      assert.equal(calls5b.length, 0);
+    }
+  }
+
+  // 18.B fetchReHeadingHelperData prefetchSpecHtml: true
+  {
+    const make18BDoc = () =>
+      parseMiniHtml(`
+        <div>
+          <ul id="pt-side-menu-full">
+            <li>
+              <span>work</span>
+              <ul>
+                <li>
+                  <span>Composite Electrical Work[PWD/BLDG/EST/93382/2021_17_1_1]</span>
+                  <ul>
+                    <li><a onclick="call_basicestimation('tok','237685685')">DPR</a></li>
+                    <li><a onclick="callembook('234144')">eMbook</a></li>
+                    <li><a onclick="callre('234307')">Revised Estimate</a></li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+          </ul>
+          <div id="pt-heading">
+            <h6 class="heading">[ PWD/BLDG/EST/93382/2021_17_1_1/RE 3 ] Test Work</h6>
+          </div>
+          <div id="pt-parent">
+            <input type="hidden" id="estEditId" value="23021474307">
+            <div class="pt-left-est">
+              <div class="pt-number-scroll">
+                <a onclick="re_change_heading('231119132')" class="active">
+                  <input type="hidden" id="headorderNo231119132" value="1">
+                  <b class="num">1</b><span class="text">Electrification</span>
+                </a>
+                <a onclick="re_change_heading('234569128')">
+                  <input type="hidden" id="headorderNo234569128" value="2">
+                  <b class="num">2</b><span class="text">Fire protection</span>
+                </a>
+              </div>
+            </div>
+            <div id="pt-slide-right">
+              <ul id="tabs">
+                <li class="pt-tab-right"><a id="updateMeasurementsMbook" onclick="updateREMbookMeasurements('2685432619')">Sync</a></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      `);
+
+    const detachedSpecHtml = `
+      <div>
+        <table id="pt-specifications">
+          <tbody>
+            <tr id="td-23510194145" class="pt-sp-top specSelect specSelect23510194145">
+              <td class="text-center" onclick="re_to_be_executed(23510194145);">1</td>
+              <td colspan="2" onclick="re_to_be_executed(23510194145);"><span class="sp-version">90.16.1.6</span></td>
+              <td></td>
+            </tr>
+            <tr class="pt-sp-middle specSelect specSelect23510194145">
+              <td rowspan="2"></td>
+              <td colspan="3"><p class="sp-content">Fire alarm cable</p><div class="pt-wz"></div></td>
+            </tr>
+            <tr class="pt-sp-bottom specSelect specSelect23510194145">
+              <td><span>10.0</span> <span>metre</span></td>
+              <td><span>@ 100.00</span></td>
+              <td><span class="amount-single">₹1000.00</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <table id="pt-specifications2">
+          <tbody>
+            <tr class="pt-sp-top" id="tr-231119132">
+              <td>1</td><td>Electrification</td>
+              <td>₹500.00<input type="hidden" id="headtotal1" name="headtotal" class="headtotal" value="500.00"></td>
+              <td>₹500.00</td>
+            </tr>
+            <tr class="pt-sp-top" id="tr-234569128">
+              <td>2</td><td>Fire protection</td>
+              <td>₹1000.00<input type="hidden" id="headtotal2" name="headtotal" class="headtotal" value="1000.00"></td>
+              <td>₹1500.00</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    // 1) prefetchSpecHtml: true with valid detached HTML
+    {
+      const calls = [];
+      const cache = makeFreshCache();
+      const res = await reBatch.fetchReHeadingHelperData({
+        doc: make18BDoc(),
+        bridgeCtx: { curHeadId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+        contextOverride: { headId: '234569128', headOrderNo: '2', headingName: 'Fire protection' },
+        restoreCtx: { reEstId: '2685432619', headId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+        prefetchSpecHtml: true,
+        forceRefresh: true,
+        cache,
+        postForm: async (ep, params) => {
+          calls.push({ ep, params });
+          if (ep === 'change_re_heading.pro') {
+            return params.estHeadid === '234569128' ? detachedSpecHtml : '<div>ok</div>';
+          }
+          if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro') {
+            return '<table id="pt-specifications"></table>';
+          }
+          if (ep === 'showApprovedHeadingList.pro') {
+            return '<table id="pt-specifications2"><tr class="pt-sp-top"><td>1</td><td>E</td><td>500.00</td><td>500.00</td></tr></table>';
+          }
+          if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+          throw new Error('Unexpected endpoint: ' + ep);
+        },
+      });
+      assert.equal(calls[0].ep, 'change_re_heading.pro');
+      assert.equal(res.ok, true);
+      assert.ok(res.bundle && res.bundle.specSnapshot);
+      assert.equal(res.bundle.specSnapshot.headId, '234569128');
+      assert.equal(res.bundle.specSnapshot.headingName, 'Fire protection');
+      assert.ok(res.bundle.specSnapshot.items.length >= 1);
+      assert.equal(res.bundle.specSnapshot.pageTotals && res.bundle.specSnapshot.pageTotals.ok, true);
+      assert.equal(typeof reBatch.getCachedHeadingSpecSnapshot, 'function');
+      const cachedSnap = reBatch.getCachedHeadingSpecSnapshot('2685432619', '234569128', cache);
+      assert.deepEqual(cachedSnap, res.bundle.specSnapshot);
+    }
+
+    // 2) prefetchSpecHtml: true with empty/non-table HTML -> specSnapshot === null, cache still populated
+    {
+      const cache2 = makeFreshCache();
+      const res2 = await reBatch.fetchReHeadingHelperData({
+        doc: make18BDoc(),
+        bridgeCtx: { curHeadId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+        contextOverride: { headId: '234569128', headOrderNo: '2', headingName: 'Fire protection' },
+        restoreCtx: { reEstId: '2685432619', headId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+        prefetchSpecHtml: true,
+        forceRefresh: true,
+        cache: cache2,
+        postForm: async (ep) => {
+          if (ep === 'change_re_heading.pro') return '<div>no table</div>';
+          if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro') {
+            return '<table id="pt-specifications"></table>';
+          }
+          if (ep === 'showApprovedHeadingList.pro') {
+            return '<table id="pt-specifications2"><tr class="pt-sp-top"><td>1</td><td>E</td><td>500.00</td><td>500.00</td></tr></table>';
+          }
+          if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+          throw new Error('Unexpected endpoint: ' + ep);
+        },
+      });
+      assert.equal(res2.ok, true);
+      assert.equal(res2.bundle.specSnapshot, null);
+      assert.equal(cache2.byHeadingKey.has('2685432619|234569128'), true);
+    }
+
+    // 3) Without prefetchSpecHtml -> change_re_heading.pro is NOT called at index 0 (only in restore at the end)
+    {
+      const calls3 = [];
+      const res3 = await reBatch.fetchReHeadingHelperData({
+        doc: make18BDoc(),
+        bridgeCtx: { curHeadId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+        contextOverride: { headId: '234569128', headOrderNo: '2', headingName: 'Fire protection' },
+        restoreCtx: { reEstId: '2685432619', headId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+        forceRefresh: true,
+        cache: makeFreshCache(),
+        postForm: async (ep, params) => {
+          calls3.push({ ep, params });
+          if (ep === 'change_re_heading.pro') return detachedSpecHtml;
+          if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro') {
+            return '<table id="pt-specifications"></table>';
+          }
+          if (ep === 'showApprovedHeadingList.pro') {
+            return '<table id="pt-specifications2"><tr class="pt-sp-top"><td>1</td><td>E</td><td>500.00</td><td>500.00</td></tr></table>';
+          }
+          if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+          throw new Error('Unexpected endpoint: ' + ep);
+        },
+      });
+      assert.equal(res3.ok, true);
+      assert.notEqual(calls3[0].ep, 'change_re_heading.pro');
+      assert.equal(calls3[calls3.length - 1].ep, 'change_re_heading.pro');
+    }
+  }
+
+  // 18.C applyOptimisticRePagePatch round-trip & safety guards
+  {
+    assert.equal(typeof reBatch.applyOptimisticRePagePatch, 'function');
+    const patchDoc = parseMiniHtml(`
+      <div>
+        <div class="pt-left-est">
+          <div class="pt-number-scroll">
+            <a onclick="re_change_heading('231119132')" class="active">
+              <input type="hidden" id="headorderNo231119132" value="1">
+              <b class="num">1</b><span class="text">Electrification</span>
+            </a>
+          </div>
+        </div>
+        <div id="specView">
+          <table id="pt-specifications">
+            <tbody>
+              <tr id="td-1001" class="pt-sp-top specSelect specSelect1001">
+                <td class="text-center" onclick="re_to_be_executed(1001);">1</td>
+                <td colspan="2" onclick="re_to_be_executed(1001);"><span class="sp-version">1.1</span></td>
+                <td></td>
+              </tr>
+              <tr class="pt-sp-middle specSelect specSelect1001">
+                <td rowspan="2"></td>
+                <td colspan="3"><p class="sp-content">Item 1001</p><div class="pt-wz"></div></td>
+              </tr>
+              <tr class="pt-sp-bottom specSelect specSelect1001">
+                <td><span>5.0</span> <span>nos</span></td>
+                <td><span>@ 100.00</span></td>
+                <td><span class="amount-single">₹500.00</span></td>
+              </tr>
+
+              <tr id="td-1002" class="pt-sp-top specSelect specSelect1002">
+                <td class="text-center" onclick="re_to_be_executed(1002);">2</td>
+                <td colspan="2" onclick="re_to_be_executed(1002);"><span class="sp-version">1.2</span></td>
+                <td></td>
+              </tr>
+              <tr class="pt-sp-middle specSelect specSelect1002">
+                <td rowspan="2"></td>
+                <td colspan="3"><p class="sp-content">Item 1002</p><div class="pt-wz"></div></td>
+              </tr>
+              <tr class="pt-sp-bottom specSelect specSelect1002">
+                <td><span>3.0</span> <span>nos</span></td>
+                <td><span>@ 200.00</span></td>
+                <td><span class="amount-single">₹600.00</span></td>
+              </tr>
+
+              <tr id="td-1003" class="pt-sp-top specSelect specSelect1003">
+                <td class="text-center" onclick="re_to_be_executed(1003);">3</td>
+                <td colspan="2" onclick="re_to_be_executed(1003);"><span class="sp-version">1.3</span></td>
+                <td></td>
+              </tr>
+              <tr class="pt-sp-middle specSelect specSelect1003">
+                <td rowspan="2"></td>
+                <td colspan="3"><p class="sp-content">Item 1003</p><div class="pt-wz"></div></td>
+              </tr>
+              <tr class="pt-sp-bottom specSelect specSelect1003">
+                <td><span>0.0</span> <span>nos</span></td>
+                <td><span>@ 50.00</span></td>
+                <td><span class="amount-single">₹0.00</span></td>
+              </tr>
+
+              <tr id="td-1004" class="pt-sp-top specSelect specSelect1004 bg-fix">
+                <td class="text-center" onclick="re_to_be_executed(1004);">4</td>
+                <td colspan="2" onclick="re_to_be_executed(1004);"><span class="sp-version">1.4</span></td>
+                <td></td>
+              </tr>
+              <tr class="pt-sp-middle bg-fix specSelect specSelect1004">
+                <td rowspan="3"></td>
+                <td colspan="3"><p class="sp-content">Item 1004 bg-fix</p><div class="pt-wz"></div></td>
+              </tr>
+              <tr class="pt-sp-bottom bg-fix specSelect specSelect1004">
+                <td><span>4.0</span> <span>nos</span></td>
+                <td><span>@ 100.00</span></td>
+                <td><span class="amount-single">₹400.00</span></td>
+              </tr>
+              <tr class="pt-sp-bottom bg-fix specSelect specSelect1004">
+                <td><span>1.0</span> <span>nos</span></td>
+                <td><span>@ 50.00</span></td>
+                <td><span class="amount-single">₹50.00</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <table id="pt-specifications2">
+          <tbody>
+            <tr class="pt-sp-top" id="tr-231119132">
+              <td>1</td>
+              <td>Electrification</td>
+              <td>₹1500.00<input type="hidden" id="headtotal1" name="headtotal" class="headtotal" value="1500.00"></td>
+              <td>₹1500.00</td>
+            </tr>
+            <tr class="pt-sp-top" id="tr-234569128">
+              <td>2</td>
+              <td>Fire protection</td>
+              <td>₹500.00<input type="hidden" id="headtotal2" name="headtotal" class="headtotal" value="500.00"></td>
+              <td>₹2000.00</td>
+            </tr>
+            <tr class="pt-sp-top" id="tr-0">
+              <td>L</td>
+              <td>Lumpsum</td>
+              <td>₹100.00<input type="hidden" id="headtotal3" name="headtotal" class="headtotal" value="100.00"></td>
+              <td>₹2100.00</td>
+            </tr>
+            <tr class="pt-sp-top" id="tr-0">
+              <td>C</td>
+              <td>Additional Charges</td>
+              <td>₹210.00<input type="hidden" id="headtotal4" name="headtotal" class="headtotal" value="210.00"></td>
+              <td>₹2310.00</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    `);
+
+    const patchBundle = {
+      fetchedAt: Date.now(),
+      hasDevSource: true,
+      hasMbookSource: true,
+      devBySpecId: new Map([
+        ['1001', { dprQty: 10, origAmount: 1000, reExecutedQty: 2, reTbeQty: 6.5, reTotalQty: 8.5 }],
+        ['1002', { dprQty: 5, origAmount: 1000, reExecutedQty: 0, reTbeQty: 0, reTotalQty: 0 }],
+        ['1003', { dprQty: 4, origAmount: 200, reExecutedQty: 0, reTbeQty: 2.0, reTotalQty: 2.0 }],
+        ['1004', { dprQty: 4, origAmount: 400, reExecutedQty: 4, reTbeQty: 0, reTotalQty: 4.0 }],
+      ]),
+      devBySlAndCode: new Map(),
+      dprQtyBySpecId: new Map(),
+      mbookTotalsBySpecId: new Map([
+        ['1001', 2],
+        ['1002', 0],
+        ['1003', 0],
+        ['1004', 4],
+      ]),
+      mbookPendingBySpecId: new Map(),
+    };
+
+    const updatedItems = [
+      { headspecid: '1001', qty: 8.5, amount: 850.0 },
+      { headspecid: '1002', qty: 0, amount: 0 },
+      { headspecid: '1003', qty: 2.0, amount: 100.0 },
+      { headspecid: '1004', qty: 9.0, amount: 900.0 },
+    ];
+
+    const patchRes = reBatch.applyOptimisticRePagePatch(patchDoc, {
+      headId: '231119132',
+      items: updatedItems,
+      bundle: patchBundle,
+    });
+    assert.equal(patchRes.patched, true);
+
+    const afterSpec = reBatch.extractReSpecItems(patchDoc);
+    const byId = new Map(afterSpec.items.map((it) => [it.headspecid, it]));
+    assert.equal(byId.get('1001').qty, 8.5);
+    assert.equal(byId.get('1001').amount, 850);
+    assert.equal(byId.get('1002').qty, 0);
+    assert.equal(byId.get('1002').amount, 0);
+    assert.equal(byId.get('1003').qty, 2);
+    assert.equal(byId.get('1003').amount, 100);
+    assert.equal(byId.get('1004').qty, 4);
+    assert.equal(byId.get('1004').amount, 400);
+
+    const bgFixBottomRows = patchDoc.querySelectorAll('#pt-specifications tr.pt-sp-bottom.specSelect1004');
+    assert.equal(bgFixBottomRows.length, 2);
+    assert.ok(bgFixBottomRows[0].textContent.includes('4.0'));
+    assert.ok(bgFixBottomRows[0].textContent.includes('400.00'));
+
+    const afterTotals = reBatch.extractRePageTotalsFromDoc(patchDoc, '231119132');
+    assert.equal(afterTotals.ok, true);
+    assert.ok(Math.abs(afterTotals.specsReTotal - 1850) < 0.01);
+    assert.ok(Math.abs(afterTotals.extraChargesReAmt - 310) < 0.01);
+    assert.ok(Math.abs(afterTotals.grandReTotal - 2160) < 0.01);
+
+    const trHead1 = patchDoc.getElementById('tr-231119132');
+    const trHead2 = patchDoc.getElementById('tr-234569128');
+    const trZeroRows = patchDoc.querySelectorAll('#pt-specifications2 tr#tr-0');
+    const trL = trZeroRows[0];
+    const trC = trZeroRows[1];
+    assert.equal(patchDoc.getElementById('headtotal1').value, '1350.00');
+    assert.ok(trHead1.querySelectorAll('td')[3].textContent.includes('1350.00'));
+    assert.ok(trHead2.querySelectorAll('td')[3].textContent.includes('1850.00'));
+    assert.ok(trL.querySelectorAll('td')[3].textContent.includes('1950.00'));
+    assert.equal(patchDoc.getElementById('headtotal4').value, '210.00');
+    assert.ok(trC.querySelectorAll('td')[3].textContent.includes('2310.00'));
+
+    assert.ok(patchDoc.querySelectorAll('#pt-specifications .p3h-re-item-helper').length >= 3);
+
+    // Cross-heading mismatch guard
+    const mismatchRes = reBatch.applyOptimisticRePagePatch(patchDoc, {
+      headId: '999999999',
+      items: updatedItems,
+      bundle: patchBundle,
+    });
+    assert.equal(mismatchRes.patched, false);
+    assert.equal(mismatchRes.reason, 'head_mismatch');
+    assert.equal(patchDoc.getElementById('headtotal1').value, '1350.00');
+    assert.ok(trHead2.querySelectorAll('td')[3].textContent.includes('1850.00'));
+  }
+
+  // 18.D page-bridge.js VM tests for re:switchHeading chained AJAX & re:refreshAfterDelete p3h:re:refreshed
+  {
+    const bridgeListeners = {};
+    const dispatchedEvents = [];
+    const docEventListeners = new Map();
+    const asyncWaiters = new Map();
+    const spec2El = { id: 'pt-specifications2', updatedFlag: false, textContent: '' };
+
+    const jqFn = (target) => ({
+      on: (ev, fn) => {
+        if (!docEventListeners.has(target)) docEventListeners.set(target, new Map());
+        const byEv = docEventListeners.get(target);
+        if (!byEv.has(ev)) byEv.set(ev, new Set());
+        byEv.get(ev).add(fn);
+      },
+      off: (ev, fn) => {
+        const byEv = docEventListeners.get(target);
+        if (byEv && byEv.has(ev)) byEv.get(ev).delete(fn);
+      },
+    });
+    jqFn.active = 0;
+
+    const sandboxDoc = {
+      querySelector: (sel) => (sel === '#pt-specifications2' ? spec2El : null),
+      querySelectorAll: () => [],
+      getElementById: (id) =>
+        id === 'headorderNo2535244712' || id === 'headorderNo2535244999' ? { id } : null,
+      addEventListener: (name, fn) => {
+        bridgeListeners[name] = fn;
+      },
+      dispatchEvent: (ev) => {
+        dispatchedEvents.push(ev);
+        if (ev && ev.type === 'p3h:bridge:res' && typeof ev.detail === 'string') {
+          try {
+            const parsed = JSON.parse(ev.detail);
+            const waiter = asyncWaiters.get(parsed.id);
+            if (waiter) {
+              asyncWaiters.delete(parsed.id);
+              waiter(parsed);
+            }
+          } catch (_e) {}
+        }
+      },
+    };
+
+    const fireAjaxStop = () => {
+      const byEv = docEventListeners.get(sandboxDoc);
+      const handlers = byEv && byEv.get('ajaxStop') ? Array.from(byEv.get('ajaxStop')) : [];
+      for (const fn of handlers) fn();
+    };
+
+    const sandbox = {
+      Symbol,
+      Set,
+      WeakMap,
+      Array,
+      JSON,
+      String,
+      Boolean,
+      Number,
+      Error,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      CustomEvent: class {
+        constructor(type, init) {
+          this.type = type;
+          this.detail = init && init.detail;
+        }
+      },
+      document: sandboxDoc,
+      window: {
+        CURHEADID: '2535244712',
+        SELTAB: 'AH',
+        SELITEM: '',
+        jQuery: jqFn,
+        checkMeasurementTabExists: () => '0',
+        re_change_heading: () => {},
+        call_left_spec_list: () => {},
+      },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(extDir, 'page-bridge.js'), 'utf8'), sandbox, {
+      filename: 'page-bridge.js',
+    });
+
+    let seq = 0;
+    const callBridgeAsync = (action, payload) => {
+      const reqId = `s18_${++seq}`;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          asyncWaiters.delete(reqId);
+          reject(new Error(`Timed out waiting for ${action}`));
+        }, 2000);
+        asyncWaiters.set(reqId, (parsed) => {
+          clearTimeout(timer);
+          resolve(parsed);
+        });
+        bridgeListeners['p3h:bridge:req']({
+          detail: JSON.stringify({ id: reqId, action, payload }),
+        });
+      });
+    };
+
+    const callBridgeSync = (action, payload) => {
+      const reqId = `s18_sync_${++seq}`;
+      bridgeListeners['p3h:bridge:req']({
+        detail: JSON.stringify({ id: reqId, action, payload }),
+      });
+      const ev = dispatchedEvents.filter((e) => e.type === 'p3h:bridge:res').pop();
+      assert.ok(ev);
+      return JSON.parse(ev.detail).result;
+    };
+
+    // 1) Single-AJAX re:switchHeading resolves <100ms after ajaxStop
+    {
+      let ajaxStopAt = 0;
+      sandbox.window.CURHEADID = '2535244712';
+      sandbox.window.re_change_heading = (hid) => {
+        jqFn.active = 1;
+        setTimeout(() => {
+          sandbox.window.CURHEADID = String(hid);
+          jqFn.active = 0;
+          ajaxStopAt = Date.now();
+          fireAjaxStop();
+        }, 10);
+      };
+      const res = await callBridgeAsync('re:switchHeading', { headId: '2535244999' });
+      const elapsedAfterStop = Date.now() - ajaxStopAt;
+      assert.equal(res.ok, true);
+      assert.equal(res.result.curHeadId, '2535244999');
+      assert.ok(elapsedAfterStop < 100, `Expected <100ms after ajaxStop, got ${elapsedAfterStop}ms`);
+    }
+
+    // 2) Chained 2-step AJAX re:switchHeading waits for ajax2 before resolving
+    {
+      spec2El.updatedFlag = false;
+      sandbox.window.CURHEADID = '2535244712';
+      sandbox.window.re_change_heading = (hid) => {
+        jqFn.active = 1;
+        setTimeout(() => {
+          sandbox.window.CURHEADID = String(hid);
+          jqFn.active = 0;
+          fireAjaxStop();
+          setTimeout(() => {
+            jqFn.active = 1;
+            setTimeout(() => {
+              spec2El.updatedFlag = true;
+              jqFn.active = 0;
+              fireAjaxStop();
+            }, 20);
+          }, 10);
+        }, 45);
+      };
+      const res = await callBridgeAsync('re:switchHeading', { headId: '2535244999' });
+      assert.equal(res.ok, true);
+      assert.equal(spec2El.updatedFlag, true, 're:switchHeading resolved before chained ajax2 finished');
+    }
+
+    // 3) re:refreshAfterDelete dispatches p3h:re:refreshed on ajaxStop, and handles rapid back-to-back calls
+    {
+      dispatchedEvents.length = 0;
+      sandbox.window.re_change_heading = () => {
+        jqFn.active = 1;
+      };
+      const r1 = callBridgeSync('re:refreshAfterDelete', { headId: '2535244712', lastHeadSpecId: '26523254105' });
+      assert.equal(r1.refreshed, true);
+      await new Promise((r) => setTimeout(r, 10));
+      jqFn.active = 0;
+      fireAjaxStop();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const refreshedEv1 = dispatchedEvents.find((e) => e.type === 'p3h:re:refreshed');
+      assert.ok(refreshedEv1, 'Expected p3h:re:refreshed event on ajaxStop');
+      assert.equal(JSON.parse(refreshedEv1.detail).headId, '2535244712');
+
+      // Rapid back-to-back calls within 5ms
+      dispatchedEvents.length = 0;
+      jqFn.active = 1;
+      callBridgeSync('re:refreshAfterDelete', { headId: '2535244712', lastHeadSpecId: '1' });
+      await new Promise((r) => setTimeout(r, 5));
+      callBridgeSync('re:refreshAfterDelete', { headId: '2535244712', lastHeadSpecId: '2' });
+      await new Promise((r) => setTimeout(r, 15));
+      jqFn.active = 0;
+      fireAjaxStop();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const refreshedEv2 = dispatchedEvents.filter((e) => e.type === 'p3h:re:refreshed');
+      assert.ok(refreshedEv2.length >= 1, 'Expected p3h:re:refreshed for second rapid call');
+      assert.equal(JSON.parse(refreshedEv2[refreshedEv2.length - 1].detail).headId, '2535244712');
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 19. RE Row Checkbox-Only Selection & CSS Cursor Regression Tests
+// ---------------------------------------------------------------------------
+{
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { fileURLToPath } = require('node:url');
+  const vm = require('node:vm');
+  const extDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  const reBatchSrc = fs.readFileSync(path.join(extDir, 're-batch.js'), 'utf8');
+  const openModalIdx = reBatchSrc.indexOf('function openReBatchModal(');
+  assert.ok(openModalIdx !== -1, 'Expected openReBatchModal in re-batch.js');
+
+  const listenerMarker = "tbody.addEventListener('click',";
+  const listenerCallIdx = reBatchSrc.indexOf(listenerMarker, openModalIdx);
+  assert.ok(listenerCallIdx !== -1, 'Expected tbody.addEventListener(\'click\', ...) in openReBatchModal');
+
+  let pos = listenerCallIdx + listenerMarker.length;
+  while (pos < reBatchSrc.length && /\s/.test(reBatchSrc[pos])) pos++;
+  const fnStart = pos;
+  const openBraceIdx = reBatchSrc.indexOf('{', fnStart);
+  assert.ok(openBraceIdx !== -1, 'Expected opening brace for tbody click listener');
+
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+  let fnEnd = -1;
+
+  for (let i = openBraceIdx; i < reBatchSrc.length; i++) {
+    const ch = reBatchSrc[i];
+    const next = reBatchSrc[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inTemplate) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '`') {
+        inTemplate = false;
+      } else if (ch === '$' && next === '{') {
+        depth++;
+        i++;
+      } else if (ch === '}') {
+        depth--;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '`') {
+      inTemplate = true;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        fnEnd = i + 1;
+        break;
+      }
+    }
+  }
+
+  assert.ok(fnEnd > openBraceIdx, 'Expected balanced closing brace for tbody click listener');
+  const listenerSrc = reBatchSrc.slice(fnStart, fnEnd);
+
+  const items = [
+    { headspecid: 's0', index: 0 },
+    { headspecid: 's1', index: 1 },
+    { headspecid: 's2', index: 2 },
+    { headspecid: 's3', index: 3 },
+  ];
+
+  const makeMockRow = (sid, idx, hidden = false) => {
+    const tr = {
+      style: { display: hidden ? 'none' : '' },
+      getAttribute: (name) => {
+        if (name === 'data-specid') return sid;
+        if (name === 'data-idx') return String(idx);
+        return null;
+      },
+      querySelector: (sel) => (sel === '.p3h-re-cb' ? cb : null),
+      closest: (sel) => (sel === 'tr.p3h-re-row' ? tr : null),
+    };
+    const cb = {
+      checked: false,
+      closest: (sel) => {
+        if (sel === '.p3h-re-cb') return cb;
+        if (sel === 'tr.p3h-re-row') return tr;
+        return null;
+      },
+    };
+    const td = {
+      closest: (sel) => (sel === 'tr.p3h-re-row' ? tr : null),
+    };
+    return { tr, cb, td, sid, idx };
+  };
+
+  const rows = [
+    makeMockRow('s0', 0, false),
+    makeMockRow('s1', 1, true),
+    makeMockRow('s2', 2, false),
+    makeMockRow('s3', 3, false),
+  ];
+
+  const selectedSet = new Set();
+  const savingRowIds = new Set();
+  let syncCalls = 0;
+
+  const sandbox = {
+    Set,
+    Math,
+    Boolean,
+    String,
+    Number,
+    parseInt,
+    uiState: { isRunning: false, cancelRequested: false },
+    selectedSet,
+    savingRowIds,
+    lastClickedIndex: null,
+    rowNodes: rows.map((r) => r.tr),
+    items,
+    syncSelectionUi: () => {
+      syncCalls += 1;
+      rows.forEach((r) => {
+        r.cb.checked = selectedSet.has(r.sid);
+      });
+    },
+    openMbookPendingModal: () => {},
+    tbeDetailsBySpecId: new Map(),
+    itemBySpecId: new Map(),
+    helperModelBySpecId: new Map(),
+    committedTbeBySpecId: new Map(),
+    QTY_EPS: 1e-6,
+    setRowTbeInputValue: () => {},
+    restoreRowCommittedPreview: () => {},
+    runRowTbeMutation: () => {},
+    confirm: () => false,
+    openSplitCard: () => {},
+  };
+
+  const listener = vm.runInNewContext(`(${listenerSrc})`, sandbox, {
+    filename: 're-batch-tbody-click.js',
+  });
+  const makeEvent = (target, opts = {}) => ({
+    target,
+    shiftKey: Boolean(opts.shiftKey),
+    stopPropagation: () => {},
+  });
+
+  // 1) Clicking non-checkbox <td> must NOT mutate selection, lastClickedIndex, or call syncSelectionUi
+  listener(makeEvent(rows[0].td));
+  assert.strictEqual(selectedSet.has('s0'), false, 'Clicking <td> must not select row');
+  assert.strictEqual(sandbox.lastClickedIndex, null, 'Clicking <td> must not update lastClickedIndex');
+  assert.strictEqual(syncCalls, 0, 'Clicking <td> must not call syncSelectionUi');
+
+  selectedSet.add('s2');
+  listener(makeEvent(rows[2].td));
+  assert.strictEqual(selectedSet.has('s2'), true, 'Clicking <td> must not deselect already-selected row');
+  assert.strictEqual(sandbox.lastClickedIndex, null, 'Clicking <td> must leave lastClickedIndex null');
+  assert.strictEqual(syncCalls, 0, 'Clicking <td> on selected row must not call syncSelectionUi');
+
+  // 2) Clicking input.p3h-re-cb checks/unchecks, updates lastClickedIndex, and calls syncSelectionUi
+  selectedSet.clear();
+  sandbox.lastClickedIndex = null;
+  syncCalls = 0;
+
+  rows[0].cb.checked = true;
+  listener(makeEvent(rows[0].cb));
+  assert.strictEqual(selectedSet.has('s0'), true, 'Clicking checked checkbox must add sid to selectedSet');
+  assert.strictEqual(sandbox.lastClickedIndex, 0, 'Clicking checkbox must update lastClickedIndex');
+  assert.strictEqual(syncCalls, 1, 'Clicking checkbox must call syncSelectionUi');
+
+  rows[0].cb.checked = false;
+  listener(makeEvent(rows[0].cb));
+  assert.strictEqual(selectedSet.has('s0'), false, 'Clicking unchecked checkbox must remove sid from selectedSet');
+  assert.strictEqual(sandbox.lastClickedIndex, 0);
+  assert.strictEqual(syncCalls, 2);
+
+  // 3) Shift+Click on input.p3h-re-cb selects/deselects visible rows in [lo, hi] and skips hidden rows
+  selectedSet.clear();
+  sandbox.lastClickedIndex = null;
+  syncCalls = 0;
+
+  rows[0].cb.checked = true;
+  listener(makeEvent(rows[0].cb));
+  rows[3].cb.checked = true;
+  listener(makeEvent(rows[3].cb, { shiftKey: true }));
+  assert.strictEqual(selectedSet.has('s0'), true);
+  assert.strictEqual(selectedSet.has('s1'), false, 'Shift+Click must skip hidden row (display: none)');
+  assert.strictEqual(selectedSet.has('s2'), true);
+  assert.strictEqual(selectedSet.has('s3'), true);
+  assert.strictEqual(sandbox.lastClickedIndex, 3);
+  assert.strictEqual(syncCalls, 2);
+
+  rows[0].cb.checked = false;
+  listener(makeEvent(rows[0].cb, { shiftKey: true }));
+  assert.strictEqual(selectedSet.has('s0'), false, 'Shift+Click deselect must clear visible range');
+  assert.strictEqual(selectedSet.has('s2'), false, 'Shift+Click deselect must clear visible range');
+  assert.strictEqual(selectedSet.has('s3'), false, 'Shift+Click deselect must clear visible range');
+  assert.strictEqual(sandbox.lastClickedIndex, 0);
+  assert.strictEqual(syncCalls, 3);
+
+  // 4) Clicking input.p3h-re-cb while savingRowIds.has(sid) must NOT mutate selectedSet and MUST call syncSelectionUi
+  selectedSet.clear();
+  savingRowIds.clear();
+  sandbox.lastClickedIndex = null;
+  syncCalls = 0;
+  savingRowIds.add('s2');
+
+  rows[2].cb.checked = true;
+  listener(makeEvent(rows[2].cb));
+  assert.strictEqual(selectedSet.has('s2'), false, 'Saving row checkbox click must not add sid to selectedSet');
+  assert.strictEqual(syncCalls, 1, 'Saving row checkbox click must call syncSelectionUi to revert UI');
+  assert.strictEqual(rows[2].cb.checked, false, 'syncSelectionUi must revert checkbox state for saving row');
+
+  selectedSet.add('s2');
+  rows[2].cb.checked = false;
+  syncCalls = 0;
+  listener(makeEvent(rows[2].cb));
+  assert.strictEqual(selectedSet.has('s2'), true, 'Saving row checkbox click must not remove sid from selectedSet');
+  assert.strictEqual(syncCalls, 1, 'Saving row checkbox click must call syncSelectionUi to restore checked UI');
+  assert.strictEqual(rows[2].cb.checked, true);
+
+  // 5) CSS rules in overlay.css: .p3h-re-row has no cursor: pointer; checkboxes have cursor: pointer
+  const cssText = fs.readFileSync(path.join(extDir, 'overlay.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const cssRules = [];
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let ruleMatch;
+  while ((ruleMatch = ruleRe.exec(cssText)) !== null) {
+    const selectors = ruleMatch[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    cssRules.push({ selectors, body: ruleMatch[2] });
+  }
+
+  const rowRules = cssRules.filter((r) => r.selectors.includes('.p3h-re-row'));
+  assert.ok(rowRules.length > 0, 'Expected .p3h-re-row rule in overlay.css');
+  for (const r of rowRules) {
+    assert.strictEqual(
+      /cursor\s*:\s*pointer\b/i.test(r.body),
+      false,
+      '.p3h-re-row rule must NOT contain cursor: pointer'
+    );
+  }
+
+  const hasCursorPointerFor = (selector) =>
+    cssRules.some(
+      (r) => r.selectors.includes(selector) && /cursor\s*:\s*pointer\b/i.test(r.body)
+    );
+  assert.ok(hasCursorPointerFor('.p3h-re-cb'), 'Expected .p3h-re-cb to have cursor: pointer in overlay.css');
+  assert.ok(
+    hasCursorPointerFor('#p3h-re-header-cb'),
+    'Expected #p3h-re-header-cb to have cursor: pointer in overlay.css'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 18.F RE Heading Switch & Bridge Timing Regression Tests
+// ---------------------------------------------------------------------------
+{
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { fileURLToPath } = require('node:url');
+  const vm = require('node:vm');
+  const extDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  const s18fResults = [];
+  const run18fCase = async (name, fn) => {
+    try {
+      await fn();
+      s18fResults.push({ name, ok: true });
+    } catch (err) {
+      s18fResults.push({ name, ok: false, error: err && err.message ? err.message : String(err) });
+    }
+  };
+
+  // Helper: create a fresh page-bridge.js VM context with controllable #pt-specifications and a.active
+  const createBridgeVm = () => {
+    const bridgeListeners = {};
+    const dispatchedEvents = [];
+    const docEventListeners = new Map();
+    const asyncWaiters = new Map();
+    let specRowIds = ['td-old'];
+    let activeLinkOnclick = "re_change_heading('100')";
+    const spec2El = { id: 'pt-specifications2', updatedFlag: false, textContent: '' };
+
+    const jqFn = (target) => ({
+      on: (ev, fn) => {
+        if (!docEventListeners.has(target)) docEventListeners.set(target, new Map());
+        const byEv = docEventListeners.get(target);
+        if (!byEv.has(ev)) byEv.set(ev, new Set());
+        byEv.get(ev).add(fn);
+      },
+      off: (ev, fn) => {
+        const byEv = docEventListeners.get(target);
+        if (byEv && byEv.has(ev)) byEv.get(ev).delete(fn);
+      },
+    });
+    jqFn.active = 0;
+
+    const sandboxDoc = {
+      querySelector: (sel) => {
+        if (sel === '#pt-specifications2') return spec2El;
+        if (sel === '.pt-left-est .pt-number-scroll a.active') {
+          return { getAttribute: (n) => (n === 'onclick' ? activeLinkOnclick : null) };
+        }
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        if (sel === '#pt-specifications tr') {
+          return specRowIds.map((id) => ({ getAttribute: (n) => (n === 'id' ? id : null) }));
+        }
+        return [];
+      },
+      getElementById: (id) =>
+        id === 'headorderNo100' || id === 'headorderNo200' ? { id } : null,
+      addEventListener: (name, fn) => {
+        bridgeListeners[name] = fn;
+      },
+      dispatchEvent: (ev) => {
+        dispatchedEvents.push(ev);
+        if (ev && ev.type === 'p3h:bridge:res' && typeof ev.detail === 'string') {
+          try {
+            const parsed = JSON.parse(ev.detail);
+            const waiter = asyncWaiters.get(parsed.id);
+            if (waiter) {
+              asyncWaiters.delete(parsed.id);
+              waiter(parsed);
+            }
+          } catch (_e) {}
+        }
+      },
+    };
+
+    const fireAjaxStop = () => {
+      const byEv = docEventListeners.get(sandboxDoc);
+      const handlers = byEv && byEv.get('ajaxStop') ? Array.from(byEv.get('ajaxStop')) : [];
+      for (const fn of handlers) fn();
+    };
+
+    const sandbox = {
+      Symbol,
+      Set,
+      WeakMap,
+      Array,
+      JSON,
+      String,
+      Boolean,
+      Number,
+      Error,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      CustomEvent: class {
+        constructor(type, init) {
+          this.type = type;
+          this.detail = init && init.detail;
+        }
+      },
+      document: sandboxDoc,
+      window: {
+        CURHEADID: '100',
+        SELTAB: 'AH',
+        SELITEM: '',
+        jQuery: jqFn,
+        checkMeasurementTabExists: () => '0',
+        re_change_heading: () => {},
+        call_left_spec_list: () => {},
+      },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(extDir, 'page-bridge.js'), 'utf8'), sandbox, {
+      filename: 'page-bridge.js',
+    });
+
+    let seq = 0;
+    const callBridgeAsync = (action, payload) => {
+      const reqId = `s18f_${++seq}`;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          asyncWaiters.delete(reqId);
+          reject(new Error(`Timed out waiting for ${action}`));
+        }, 2000);
+        asyncWaiters.set(reqId, (parsed) => {
+          clearTimeout(timer);
+          resolve(parsed);
+        });
+        bridgeListeners['p3h:bridge:req']({
+          detail: JSON.stringify({ id: reqId, action, payload }),
+        });
+      });
+    };
+
+    return {
+      sandbox,
+      jqFn,
+      bridgeListeners,
+      dispatchedEvents,
+      fireAjaxStop,
+      callBridgeAsync,
+      setSpecRowIds: (ids) => {
+        specRowIds = ids.slice();
+      },
+      getSpecRowIds: () => specRowIds.slice(),
+      setActiveLinkOnclick: (oc) => {
+        activeLinkOnclick = oc;
+      },
+    };
+  };
+
+  // Test 1a: re:switchHeading waits for async #pt-specifications table swap even when CURHEADID + a.active flip synchronously
+  await run18fCase('1a re:switchHeading waits for async table swap after sync CURHEADID+a.active flip', async () => {
+    const bvm = createBridgeVm();
+    bvm.sandbox.window.CURHEADID = '100';
+    bvm.jqFn.active = 0;
+    bvm.setSpecRowIds(['td-old']);
+    bvm.setActiveLinkOnclick("re_change_heading('100')");
+
+    bvm.sandbox.window.re_change_heading = (hid) => {
+      // PRICE 3.0 flips CURHEADID and a.active synchronously at 0ms before AJAX starts
+      bvm.sandbox.window.CURHEADID = String(hid);
+      bvm.setActiveLinkOnclick(`re_change_heading('${String(hid)}')`);
+      setTimeout(() => {
+        bvm.jqFn.active = 1;
+        setTimeout(() => {
+          bvm.setSpecRowIds(['td-new']);
+          bvm.jqFn.active = 0;
+          bvm.fireAjaxStop();
+        }, 15);
+      }, 25);
+    };
+
+    const res = await bvm.callBridgeAsync('re:switchHeading', { headId: '200' });
+    assert.equal(res.ok, true);
+    assert.deepEqual(
+      bvm.getSpecRowIds(),
+      ['td-new'],
+      're:switchHeading resolved before #pt-specifications swapped from td-old to td-new'
+    );
+  });
+
+  // Test 1b: armPostRefreshNotify disarms when window.re_change_heading throws synchronously
+  await run18fCase('1b armPostRefreshNotify disarms on synchronous re_change_heading throw', async () => {
+    const bvm = createBridgeVm();
+    bvm.dispatchedEvents.length = 0;
+    bvm.sandbox.window.re_change_heading = () => {
+      throw new Error('sync re_change_heading boom');
+    };
+
+    bvm.bridgeListeners['p3h:bridge:req']({
+      detail: JSON.stringify({
+        id: 's18f_1b_throw',
+        action: 're:refreshAfterDelete',
+        payload: { headId: '100', lastHeadSpecId: '1' },
+      }),
+    });
+
+    const errResEv = bvm.dispatchedEvents.find((e) => e.type === 'p3h:bridge:res');
+    assert.ok(errResEv, 'Expected bridge error response');
+    assert.equal(JSON.parse(errResEv.detail).ok, false);
+
+    bvm.fireAjaxStop();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const refreshedEvents = bvm.dispatchedEvents.filter((e) => e.type === 'p3h:re:refreshed');
+    assert.equal(
+      refreshedEvents.length,
+      0,
+      `Expected 0 p3h:re:refreshed events after sync throw, got ${refreshedEvents.length}`
+    );
+  });
+
+  // Test 2: headOrderNo resolution with contextOverride & restoreReSession
+  await run18fCase('2 headOrderNo resolution with contextOverride and restoreReSession', async () => {
+    const makeTest2Doc = () =>
+      parseMiniHtml(`
+        <div>
+          <ul id="pt-side-menu-full">
+            <li><span>work</span><ul><li>
+              <span>Composite Work[PWD/BLDG/EST/93382/2021_17_1_1]</span>
+              <ul>
+                <li><a onclick="call_basicestimation('tok','237685685')">DPR</a></li>
+                <li><a onclick="callembook('234144')">eMbook</a></li>
+                <li><a onclick="callre('999')">Revised Estimate</a></li>
+              </ul>
+            </li></ul></li>
+          </ul>
+          <div id="pt-heading"><h6 class="heading">[ PWD/BLDG/EST/93382/2021_17_1_1/RE 3 ] Test Work</h6></div>
+          <div id="pt-parent">
+            <input type="hidden" id="estEditId" value="23021474307">
+            <div class="pt-left-est">
+              <div class="pt-number-scroll">
+                <a onclick="re_change_heading('100')" class="active">
+                  <input type="hidden" id="headorderNo100" value="1">
+                  <b class="num">1</b><span class="text">Heading A</span>
+                </a>
+                <a onclick="re_change_heading('200')">
+                  <input type="hidden" id="headorderNo200" value="4">
+                  <b class="num">4</b><span class="text">Heading B</span>
+                </a>
+              </div>
+            </div>
+            <div id="pt-slide-right">
+              <ul id="tabs">
+                <li class="pt-tab-right"><a id="updateMeasurementsMbook" onclick="updateREMbookMeasurements('999')">Sync</a></li>
+              </ul>
+            </div>
+          </div>
+          <table id="pt-specifications"></table>
+          <table id="pt-specifications2"></table>
+        </div>
+      `);
+
+    const doc2 = makeTest2Doc();
+    const calls2a = [];
+    const cache2 = {
+      byHeadingKey: new Map(),
+      specByHeadingKey: new Map(),
+      pendingAeByActivityId: new Map(),
+      pendingEntriesAeByActivityId: new Map(),
+      dprTotalsByDprEstId: new Map(),
+    };
+    await reBatch.fetchReHeadingHelperData({
+      doc: doc2,
+      bridgeCtx: { curHeadId: '100', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      contextOverride: { headId: '200' },
+      restoreCtx: { reEstId: '999', headId: '100', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      prefetchSpecHtml: true,
+      forceRefresh: true,
+      cache: cache2,
+      postForm: async (ep, params) => {
+        calls2a.push({ ep, params });
+        if (ep === 'change_re_heading.pro') return '<table id="pt-specifications"></table>';
+        if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+        if (ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro') {
+          return '<table id="pt-specifications"></table>';
+        }
+        if (ep === 'showApprovedHeadingList.pro') return '<table id="pt-specifications2"></table>';
+        if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+        if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+        if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+        throw new Error('Unexpected endpoint: ' + ep);
+      },
+    });
+    const chg200 = calls2a.find((c) => c.ep === 'change_re_heading.pro' && c.params.estHeadid === '200');
+    assert.ok(chg200, 'Expected change_re_heading.pro call for headId 200');
+    assert.equal(
+      chg200.params.headorderNo,
+      '4',
+      `fetchReHeadingHelperData contextOverride headId=200 sent headorderNo=${chg200.params.headorderNo}`
+    );
+
+    const calls2b = [];
+    await reBatch.restoreReSession(
+      { reEstId: '999', headId: '200' },
+      async (ep, params) => {
+        calls2b.push({ ep, params });
+        if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+        return '<div>ok</div>';
+      },
+      doc2
+    );
+    const restore200 = calls2b.find((c) => c.ep === 'change_re_heading.pro' && c.params.estHeadid === '200');
+    assert.ok(restore200, 'Expected restoreReSession change_re_heading.pro call for headId 200');
+    assert.equal(
+      restore200.params.headorderNo,
+      '4',
+      `restoreReSession headId=200 sent headorderNo=${restore200.params.headorderNo}`
+    );
+  });
+
+  // Helper: rich interactive DOM + VM harness for openReBatchModal state machine tests (3a-3d)
+  const buildRePageHtml = ({ reEstId, headings, activeHeadId, items, pageTotalsRows }) => {
+    const navHtml = headings
+      .map(
+        (h) => `
+          <a onclick="re_change_heading('${h.headId}')"${String(h.headId) === String(activeHeadId) ? ' class="active"' : ''}>
+            <input type="hidden" id="headorderNo${h.headId}" value="${h.orderNo}">
+            <b class="num">${h.orderNo}</b><span class="text">${h.name}</span>
+          </a>`
+      )
+      .join('');
+    const specRowsHtml = items
+      .map(
+        (it) => `
+          <tr id="td-${it.headspecid}" class="pt-sp-top specSelect specSelect${it.headspecid}">
+            <td class="text-center" onclick="re_to_be_executed(${it.headspecid});">${it.slNo}</td>
+            <td colspan="2" onclick="re_to_be_executed(${it.headspecid});"><span class="sp-version">${it.specCode}</span></td>
+            <td></td>
+          </tr>
+          <tr class="pt-sp-middle specSelect specSelect${it.headspecid}">
+            <td rowspan="2"></td>
+            <td colspan="3"><p class="sp-content">${it.desc}</p><div class="pt-wz"></div></td>
+          </tr>
+          <tr class="pt-sp-bottom specSelect specSelect${it.headspecid}">
+            <td><span>${it.qtyText}</span></td>
+            <td><span>${it.rateText}</span></td>
+            <td><span class="amount-single">₹${Number(it.amount).toFixed(2)}</span></td>
+          </tr>`
+      )
+      .join('');
+    const totRowsHtml = (pageTotalsRows || headings)
+      .map(
+        (h, idx) => `
+          <tr class="pt-sp-top" id="tr-${h.headId}">
+            <td>${h.orderNo || idx + 1}</td>
+            <td>${h.name}</td>
+            <td>₹${Number(h.headTotal || 500).toFixed(2)}<input type="hidden" id="headtotal${idx + 1}" name="headtotal" class="headtotal" value="${Number(h.headTotal || 500).toFixed(2)}"></td>
+            <td>₹${Number(h.cumTotal || 500).toFixed(2)}</td>
+          </tr>`
+      )
+      .join('');
+    return `
+      <html><body>
+        <ul id="pt-side-menu-full">
+          <li><span>work</span><ul><li>
+            <span>Composite Work[PWD/BLDG/EST/93382/2021_17_1_1]</span>
+            <ul>
+              <li><a onclick="call_basicestimation('tok','237685685')">DPR</a></li>
+              <li><a onclick="callembook('234144')">eMbook</a></li>
+              <li><a onclick="callre('${reEstId}')">Revised Estimate</a></li>
+            </ul>
+          </li></ul></li>
+        </ul>
+        <div id="pt-heading"><h6 class="heading">[ PWD/BLDG/EST/93382/2021_17_1_1/RE 3 ] Test Work</h6></div>
+        <div id="pt-parent">
+          <input type="hidden" id="estEditId" value="23021474307">
+          <div class="pt-left-est"><div class="pt-number-scroll">${navHtml}</div></div>
+          <div id="pt-slide-right">
+            <ul id="tabs">
+              <li class="pt-tab-right">
+                <a id="tobeexecuted">TBE</a>
+                <a id="updateMeasurementsMbook" onclick="updateREMbookMeasurements('${reEstId}')">Sync</a>
+              </li>
+            </ul>
+          </div>
+        </div>
+        <table id="pt-specifications"><tbody>${specRowsHtml}</tbody></table>
+        <table id="pt-specifications2"><tbody>${totRowsHtml}</tbody></table>
+      </body></html>
+    `;
+  };
+
+  const createReModalHarness = ({ initialHtml, initialHeadId, postFormImpl, asyncBridgeImpl, syncBridgeImpl }) => {
+    const parseRichHtml = (html) => {
+      const root = parseMiniHtml(html);
+      const docListeners = new Map();
+
+      const enhance = (node) => {
+        if (!node || typeof node !== 'object' || node._richEnhanced) return node;
+        node._richEnhanced = true;
+        node._listeners = new Map();
+        node.style = node.style || {};
+        node.scrollTop = 0;
+
+        Object.defineProperty(node, 'id', {
+          configurable: true,
+          get() {
+            return node.attrs.id || '';
+          },
+          set(v) {
+            node.attrs.id = String(v == null ? '' : v);
+          },
+        });
+        Object.defineProperty(node, 'title', {
+          configurable: true,
+          get() {
+            return node.attrs.title || '';
+          },
+          set(v) {
+            node.attrs.title = String(v == null ? '' : v);
+          },
+        });
+        Object.defineProperty(node, 'type', {
+          configurable: true,
+          get() {
+            return node.attrs.type || '';
+          },
+          set(v) {
+            node.attrs.type = String(v == null ? '' : v);
+          },
+        });
+
+        Object.defineProperty(node, 'classList', {
+          configurable: true,
+          get() {
+            const getTokens = () =>
+              String(node.attrs.class || '')
+                .split(/\s+/)
+                .filter(Boolean);
+            return {
+              contains: (c) => getTokens().includes(c),
+              add: (...cs) => {
+                const set = new Set(getTokens());
+                cs.forEach((c) => c && set.add(c));
+                node.attrs.class = Array.from(set).join(' ');
+              },
+              remove: (...cs) => {
+                const rm = new Set(cs);
+                node.attrs.class = getTokens()
+                  .filter((c) => !rm.has(c))
+                  .join(' ');
+              },
+              toggle: (c, force) => {
+                const has = getTokens().includes(c);
+                const next = force !== undefined ? Boolean(force) : !has;
+                if (next) {
+                  const set = new Set(getTokens());
+                  set.add(c);
+                  node.attrs.class = Array.from(set).join(' ');
+                } else {
+                  node.attrs.class = getTokens()
+                    .filter((x) => x !== c)
+                    .join(' ');
+                }
+                return next;
+              },
+            };
+          },
+        });
+
+        Object.defineProperty(node, 'disabled', {
+          configurable: true,
+          get() {
+            return node.hasAttribute('disabled');
+          },
+          set(v) {
+            if (v) node.attrs.disabled = '';
+            else delete node.attrs.disabled;
+          },
+        });
+
+        Object.defineProperty(node, 'readOnly', {
+          configurable: true,
+          get() {
+            return node.hasAttribute('readonly');
+          },
+          set(v) {
+            if (v) node.attrs.readonly = '';
+            else delete node.attrs.readonly;
+          },
+        });
+
+        Object.defineProperty(node, 'checked', {
+          configurable: true,
+          get() {
+            return node._propChecked !== undefined
+              ? Boolean(node._propChecked)
+              : node.hasAttribute('checked');
+          },
+          set(v) {
+            node._propChecked = Boolean(v);
+            if (v) node.attrs.checked = '';
+            else delete node.attrs.checked;
+          },
+        });
+
+        Object.defineProperty(node, 'value', {
+          configurable: true,
+          get() {
+            if (node._propValue !== undefined) return node._propValue;
+            if (node.tagName === 'SELECT') {
+              const opts = node.querySelectorAll('option');
+              const sel = opts.find((o) => o.hasAttribute('selected')) || opts[0];
+              return sel ? sel.value : '';
+            }
+            return node.attrs.value !== undefined ? node.attrs.value : '';
+          },
+          set(v) {
+            const s = String(v == null ? '' : v);
+            node._propValue = s;
+            node.attrs.value = s;
+          },
+        });
+
+        const origInnerHtmlDesc = Object.getOwnPropertyDescriptor(MiniElement.prototype, 'innerHTML');
+        Object.defineProperty(node, 'innerHTML', {
+          configurable: true,
+          get() {
+            return origInnerHtmlDesc.get.call(node);
+          },
+          set(val) {
+            node._propValue = undefined;
+            origInnerHtmlDesc.set.call(node, val);
+            enhanceTree(node);
+          },
+        });
+
+        node.removeAttribute = (name) => {
+          delete node.attrs[String(name).toLowerCase()];
+        };
+        node.insertBefore = (newChild, refChild) => {
+          if (!newChild) return newChild;
+          enhanceTree(newChild);
+          if (newChild.parentElement) newChild.remove();
+          newChild.parentElement = node;
+          const idx = refChild ? node.children.indexOf(refChild) : -1;
+          if (idx >= 0) node.children.splice(idx, 0, newChild);
+          else node.children.push(newChild);
+          if (!node._orderedParts) node._orderedParts = [];
+          const pIdx = refChild ? node._orderedParts.indexOf(refChild) : -1;
+          if (pIdx >= 0) node._orderedParts.splice(pIdx, 0, newChild);
+          else node._orderedParts.push(newChild);
+          return newChild;
+        };
+        const origAppend = node.appendChild.bind(node);
+        node.appendChild = (ch) => {
+          if (ch && ch.nodeType === 3) {
+            if (!node._orderedParts) node._orderedParts = [];
+            node._orderedParts.push(ch.nodeValue || '');
+            return ch;
+          }
+          enhanceTree(ch);
+          return origAppend(ch);
+        };
+        node.scrollIntoView = () => {};
+        node.focus = () => {
+          root.activeElement = node;
+        };
+        node.blur = () => {
+          if (root.activeElement === node) root.activeElement = root.body;
+        };
+        node.addEventListener = (type, fn) => {
+          if (!node._listeners.has(type)) node._listeners.set(type, new Set());
+          node._listeners.get(type).add(fn);
+        };
+        node.removeEventListener = (type, fn) => {
+          const set = node._listeners.get(type);
+          if (set) set.delete(fn);
+        };
+        node.dispatchEvent = (ev) => {
+          const evt = ev && typeof ev === 'object' ? { ...ev } : { type: String(ev || '') };
+          if (!evt.target) evt.target = node;
+          if (typeof evt.preventDefault !== 'function') evt.preventDefault = () => {};
+          if (typeof evt.stopPropagation !== 'function') evt.stopPropagation = () => {};
+          let cur = node;
+          let stopped = false;
+          const origStop = evt.stopPropagation;
+          evt.stopPropagation = () => {
+            stopped = true;
+            origStop();
+          };
+          while (cur) {
+            const ls = cur._listeners && cur._listeners.get(evt.type);
+            if (ls) {
+              for (const fn of Array.from(ls)) fn(evt);
+            }
+            if (stopped) break;
+            cur = cur.parentElement;
+          }
+          return true;
+        };
+        node.click = () => node.dispatchEvent({ type: 'click', target: node });
+        return node;
+      };
+
+      const enhanceTree = (n) => {
+        if (!n || typeof n !== 'object') return;
+        enhance(n);
+        if (Array.isArray(n.children)) n.children.forEach(enhanceTree);
+      };
+
+      enhanceTree(root);
+      root.body = root.querySelector('body') || root;
+      root.documentElement = root;
+      root.activeElement = root.body;
+      root.createElement = (tag) => {
+        const el = new MiniElement(tag, {}, null);
+        el._orderedParts = [];
+        return enhance(el);
+      };
+      root.createTextNode = (txt) => ({ nodeType: 3, nodeValue: String(txt == null ? '' : txt) });
+      root.addEventListener = (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      };
+      root.removeEventListener = (type, fn) => {
+        const set = docListeners.get(type);
+        if (set) set.delete(fn);
+      };
+      root.dispatchEvent = (ev) => {
+        const set = docListeners.get(ev && ev.type);
+        if (set) {
+          for (const fn of Array.from(set)) fn(ev);
+        }
+        return true;
+      };
+      return root;
+    };
+
+    const doc = parseRichHtml(initialHtml);
+    let liveHeadId = String(initialHeadId || '');
+    const bridgeCalls = [];
+    const postCalls = [];
+    const pendingTimers = new Set();
+
+    const trackedSetTimeout = (fn, ms, ...args) => {
+      const t = setTimeout(() => {
+        pendingTimers.delete(t);
+        fn(...args);
+      }, ms);
+      pendingTimers.add(t);
+      return t;
+    };
+    const trackedClearTimeout = (t) => {
+      pendingTimers.delete(t);
+      clearTimeout(t);
+    };
+
+    const syncBridgeHandler = (action, payload) => {
+      bridgeCalls.push({ kind: 'sync', action, payload });
+      if (syncBridgeImpl) return syncBridgeImpl(action, payload, { doc, getLiveHeadId: () => liveHeadId });
+      if (action === 're:getContext') {
+        const orderEl = doc.getElementById('headorderNo' + liveHeadId);
+        return {
+          bridged: true,
+          ok: true,
+          result: {
+            curHeadId: liveHeadId,
+            headOrderNo: orderEl ? orderEl.value : '1',
+            selTab: 'AH',
+            selItem: '',
+            hasMeasurementFormOpen: false,
+          },
+        };
+      }
+      return { bridged: true, ok: true, result: { refreshed: true } };
+    };
+
+    const postFormHandler = async (ep, params, allowMut) => {
+      postCalls.push({ ep, params });
+      if (postFormImpl) return postFormImpl(ep, params, allowMut, { doc, getLiveHeadId: () => liveHeadId });
+      return '<table id="pt-specifications"></table>';
+    };
+
+    class VmCustomEvent {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init && init.detail;
+      }
+    }
+
+    const sandbox = {
+      Map,
+      Set,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      Math,
+      Date,
+      JSON,
+      Promise,
+      Error,
+      RegExp,
+      parseInt,
+      parseFloat,
+      isNaN,
+      isFinite,
+      console,
+      setTimeout: trackedSetTimeout,
+      clearTimeout: trackedClearTimeout,
+      setInterval,
+      clearInterval,
+      confirm: () => true,
+      alert: () => {},
+      CustomEvent: VmCustomEvent,
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      DOMParser: class {
+        parseFromString(html) {
+          return parseMiniHtml(html);
+        }
+      },
+      document: doc,
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.__P3H__ = {
+      db,
+      extractor: {
+        ...extractor,
+        postForm: postFormHandler,
+        syncBridgeCall: syncBridgeHandler,
+      },
+    };
+
+    // Route async p3h:bridge:req events to asyncBridgeImpl
+    doc.addEventListener('p3h:bridge:req', (ev) => {
+      const req = JSON.parse(ev.detail);
+      bridgeCalls.push({ kind: 'async', action: req.action, payload: req.payload });
+      Promise.resolve()
+        .then(() =>
+          asyncBridgeImpl
+            ? asyncBridgeImpl(req.action, req.payload, {
+                doc,
+                setLiveHeadId: (id) => {
+                  liveHeadId = String(id);
+                },
+                getLiveHeadId: () => liveHeadId,
+              })
+            : { ok: true, result: { ok: true, curHeadId: liveHeadId } }
+        )
+        .then((res) => {
+          doc.dispatchEvent(
+            new VmCustomEvent('p3h:bridge:res', {
+              detail: JSON.stringify({
+                id: req.id,
+                ok: res && res.ok !== undefined ? Boolean(res.ok) : true,
+                result: res && 'result' in res ? res.result : res,
+                error: res && res.error ? res.error : null,
+              }),
+            })
+          );
+        });
+    });
+
+    vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(extDir, 're-batch.js'), 'utf8'), sandbox, {
+      filename: 're-batch.js',
+    });
+
+    const api = sandbox.__P3H__.reBatch;
+    const setLivePageHtml = (html, nextHeadId) => {
+      liveHeadId = String(nextHeadId);
+      const parsed = parseRichHtml(html);
+      for (const sel of ['.pt-left-est', '#pt-specifications', '#pt-specifications2']) {
+        const curEl = doc.querySelector(sel);
+        const nextEl = parsed.querySelector(sel);
+        if (curEl && nextEl) curEl.innerHTML = nextEl.innerHTML;
+      }
+    };
+
+    const seedHeadingCache = async (headId, orderNo, headingName, specHtml) => {
+      const r = await api.fetchReHeadingHelperData({
+        doc,
+        bridgeCtx: { curHeadId: liveHeadId, headOrderNo: '1', selTab: 'AH', selItem: '' },
+        contextOverride: { headId: String(headId), headOrderNo: String(orderNo), headingName },
+        restoreCtx: { reEstId: '999', headId: liveHeadId, headOrderNo: '1', selTab: 'AH', selItem: '' },
+        prefetchSpecHtml: true,
+        forceRefresh: true,
+        postForm: async (ep, params) => {
+          if (ep === 'change_re_heading.pro' && params.estHeadid === String(headId)) return specHtml;
+          if (ep === 'change_re_heading.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro') {
+            return '<table id="pt-specifications"></table>';
+          }
+          if (ep === 'showApprovedHeadingList.pro') return '<table id="pt-specifications2"></table>';
+          if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+          if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+          return '';
+        },
+      });
+      assert.equal(r.ok, true);
+    };
+
+    const openModal = () => {
+      const btn = doc.getElementById('p3h-re-batch-btn');
+      assert.ok(btn, 'Expected #p3h-re-batch-btn to be mounted');
+      btn.click();
+      assert.ok(doc.getElementById('p3h-re-modal-overlay'), 'Expected modal overlay to open');
+    };
+
+    const switchTo = (headId) => {
+      const sel = doc.getElementById('p3h-re-heading-select');
+      sel.value = String(headId);
+      sel.dispatchEvent({ type: 'change', target: sel });
+    };
+
+    const closeModal = () => {
+      const cancelBtn = doc.getElementById('p3h-re-cancel-btn');
+      if (cancelBtn) cancelBtn.click();
+    };
+
+    const cleanup = () => {
+      for (const t of Array.from(pendingTimers)) trackedClearTimeout(t);
+      closeModal();
+    };
+
+    return {
+      doc,
+      api,
+      bridgeCalls,
+      postCalls,
+      setLivePageHtml,
+      seedHeadingCache,
+      openModal,
+      switchTo,
+      closeModal,
+      cleanup,
+    };
+  };
+
+  // Test 3a: Cached B -> Uncached C clears activeHeadingSwitchPromise so bg pre-sync runs for D
+  await run18fCase('3a cached B -> uncached C clears activeHeadingSwitchPromise for bg pre-sync D', async () => {
+    const headings = [
+      { headId: '100', orderNo: '1', name: 'Head A' },
+      { headId: '200', orderNo: '2', name: 'Head B' },
+      { headId: '300', orderNo: '3', name: 'Head C' },
+      { headId: '400', orderNo: '4', name: 'Head D' },
+    ];
+    const htmlA = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '100',
+      items: [{ headspecid: '8001', slNo: '1', specCode: '1.1', desc: 'Item A', qtyText: '2 nos', rateText: '@ 100.00', amount: 200 }],
+    });
+    const htmlB = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '200',
+      items: [{ headspecid: '9001', slNo: '1', specCode: '2.1', desc: 'Item B', qtyText: '5 nos', rateText: '@ 100.00', amount: 500 }],
+    });
+    const htmlC = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '300',
+      items: [{ headspecid: '9002', slNo: '1', specCode: '3.1', desc: 'Item C', qtyText: '3 nos', rateText: '@ 100.00', amount: 300 }],
+    });
+
+    let resolveSwitchB;
+    const switchBPending = new Promise((r) => {
+      resolveSwitchB = r;
+    });
+    let harness;
+
+    harness = createReModalHarness({
+      initialHtml: htmlA,
+      initialHeadId: '100',
+      asyncBridgeImpl: async (action, payload) => {
+        if (action === 're:switchHeading' && String(payload.headId) === '200') {
+          await switchBPending;
+          harness.setLivePageHtml(htmlB, '200');
+          return { ok: true, result: { ok: true, curHeadId: '200' } };
+        }
+        if (action === 're:switchHeading' && String(payload.headId) === '300') {
+          harness.setLivePageHtml(htmlC, '300');
+          return { ok: true, result: { ok: true, curHeadId: '300' } };
+        }
+        return { ok: true, result: { ok: true } };
+      },
+      postFormImpl: async (ep) => {
+        if (ep === 'change_re_heading.pro' || ep === 're_deviation_statement.pro' || ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro' || ep === 'embookAE_pending_head.pro' || ep === 'mbook_pending_ae.pro') {
+          return '<table id="pt-specifications"></table>';
+        }
+        if (ep === 'showApprovedHeadingList.pro') return '<table id="pt-specifications2"></table>';
+        if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+        return '';
+      },
+    });
+
+    try {
+      await harness.seedHeadingCache('100', '1', 'Head A', htmlA);
+      await harness.seedHeadingCache('200', '2', 'Head B', htmlB);
+      harness.openModal();
+
+      // Switch to cached B, then immediately switch to uncached C while B's bridge call is still pending
+      harness.switchTo('200');
+      await new Promise((r) => setTimeout(r, 15));
+      harness.switchTo('300');
+      await new Promise((r) => setTimeout(r, 15));
+
+      resolveSwitchB();
+      // Wait for C's switch + loadModalHelperData + 1100ms bg pre-sync timer for D
+      await new Promise((r) => setTimeout(r, 1350));
+
+      const fetchedD = harness.postCalls.some(
+        (c) =>
+          (c.ep === 'change_re_heading.pro' && c.params && c.params.estHeadid === '400') ||
+          (c.ep === 're_deviation_statement.pro' && c.params && c.params.estHeadId === '400')
+      );
+      assert.equal(
+        fetchedD,
+        true,
+        'Expected background pre-sync to invoke fetchReHeadingHelperData for heading D (400) after cached B -> uncached C'
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  // Test 3b: Dirty portal state across aborted/failed vs succeeded optimistic switch
+  await run18fCase('3b dirty portal state preserved on aborted/failed switch and cleared on succeeded switch', async () => {
+    const headings = [
+      { headId: '100', orderNo: '1', name: 'Head A' },
+      { headId: '200', orderNo: '2', name: 'Head B' },
+    ];
+    const htmlA = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '100',
+      items: [{ headspecid: '8001', slNo: '1', specCode: '1.1', desc: 'Item A', qtyText: '2 nos', rateText: '@ 100.00', amount: 200 }],
+    });
+    const htmlB = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '200',
+      items: [{ headspecid: '9001', slNo: '1', specCode: '2.1', desc: 'Item B', qtyText: '5 nos', rateText: '@ 100.00', amount: 500 }],
+    });
+    const tbeHtmlFor8001 = `
+      <div>
+        <a class="pt-popaddMeasureForm" onclick="save_re_to_be_executed('8001')"></a>
+        <input type="checkbox" name="measurementcheckbox" class="measurementcheckboxes" value="m1">
+      </div>
+    `;
+    const commonPostForm = async (ep) => {
+      if (ep === 'call_to_be_executed.pro') return tbeHtmlFor8001;
+      if (ep === 'delete_re_to_be_executed.pro') {
+        return JSON.stringify({ status: 'T', busstatus: 'T', message: 'Deleted', headid: '100', estheadspecid: '8001' });
+      }
+      if (ep === 'change_re_heading.pro' || ep === 're_deviation_statement.pro' || ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro' || ep === 'embookAE_pending_head.pro' || ep === 'mbook_pending_ae.pro') {
+        return '<table id="pt-specifications"></table>';
+      }
+      if (ep === 'showApprovedHeadingList.pro') return '<table id="pt-specifications2"></table>';
+      if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+      return '';
+    };
+
+    const makeDirtyOnA = async (harness) => {
+      const delBtn = harness.doc.querySelector('.p3h-re-row-del-btn[data-specid="8001"]');
+      assert.ok(delBtn, 'Expected row delete button for 8001');
+      delBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+    };
+
+    // Case 1a: Close modal BEFORE pending re:switchHeading('200') resolves
+    {
+      let resolvePendingSwitch;
+      const switchGate = new Promise((r) => {
+        resolvePendingSwitch = r;
+      });
+      const h1a = createReModalHarness({
+        initialHtml: htmlA,
+        initialHeadId: '100',
+        postFormImpl: commonPostForm,
+        asyncBridgeImpl: async (action, payload) => {
+          if (action === 're:switchHeading' && String(payload.headId) === '200') {
+            await switchGate;
+            return { ok: true, result: { ok: false, error: 'aborted' } };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+      try {
+        await h1a.seedHeadingCache('100', '1', 'Head A', htmlA);
+        await h1a.seedHeadingCache('200', '2', 'Head B', htmlB);
+        h1a.openModal();
+        await makeDirtyOnA(h1a);
+
+        h1a.switchTo('200');
+        await new Promise((r) => setTimeout(r, 15));
+        h1a.closeModal();
+        resolvePendingSwitch();
+        await new Promise((r) => setTimeout(r, 30));
+
+        const refreshCall = h1a.bridgeCalls.find(
+          (c) => c.kind === 'sync' && c.action === 're:refreshAfterDelete' && String(c.payload && c.payload.headId) === '100'
+        );
+        assert.ok(refreshCall, 'Case 1a: Expected re:refreshAfterDelete with headId=100 when closed before switch resolved');
+      } finally {
+        h1a.cleanup();
+      }
+    }
+
+    // Case 1b: re:switchHeading('200') returns { ok: true, result: { ok: false, error: 'fail' } } before close
+    {
+      const h1b = createReModalHarness({
+        initialHtml: htmlA,
+        initialHeadId: '100',
+        postFormImpl: commonPostForm,
+        asyncBridgeImpl: async (action, payload) => {
+          if (action === 're:switchHeading' && String(payload.headId) === '200') {
+            return { ok: true, result: { ok: false, error: 'fail' } };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+      try {
+        await h1b.seedHeadingCache('100', '1', 'Head A', htmlA);
+        await h1b.seedHeadingCache('200', '2', 'Head B', htmlB);
+        h1b.openModal();
+        await makeDirtyOnA(h1b);
+
+        h1b.switchTo('200');
+        await new Promise((r) => setTimeout(r, 35));
+        h1b.closeModal();
+        await new Promise((r) => setTimeout(r, 20));
+
+        const refreshCall = h1b.bridgeCalls.find(
+          (c) => c.kind === 'sync' && c.action === 're:refreshAfterDelete' && String(c.payload && c.payload.headId) === '100'
+        );
+        assert.ok(refreshCall, 'Case 1b: Expected re:refreshAfterDelete with headId=100 when switch failed before close');
+      } finally {
+        h1b.cleanup();
+      }
+    }
+
+    // Case 2: re:switchHeading('200') SUCCEEDS with zero edits on B, then close modal -> NO refreshAfterDelete(A)
+    {
+      let h2;
+      h2 = createReModalHarness({
+        initialHtml: htmlA,
+        initialHeadId: '100',
+        postFormImpl: commonPostForm,
+        asyncBridgeImpl: async (action, payload) => {
+          if (action === 're:switchHeading' && String(payload.headId) === '200') {
+            h2.setLivePageHtml(htmlB, '200');
+            return { ok: true, result: { ok: true, curHeadId: '200' } };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+      try {
+        await h2.seedHeadingCache('100', '1', 'Head A', htmlA);
+        await h2.seedHeadingCache('200', '2', 'Head B', htmlB);
+        h2.openModal();
+        await makeDirtyOnA(h2);
+
+        h2.switchTo('200');
+        await new Promise((r) => setTimeout(r, 40));
+        h2.closeModal();
+        await new Promise((r) => setTimeout(r, 20));
+
+        const refreshCallA = h2.bridgeCalls.find(
+          (c) => c.kind === 'sync' && c.action === 're:refreshAfterDelete' && String(c.payload && c.payload.headId) === '100'
+        );
+        assert.equal(refreshCallA, undefined, 'Case 2: Did not expect re:refreshAfterDelete(A) after successful switch to clean B');
+      } finally {
+        h2.cleanup();
+      }
+    }
+  });
+
+  // Test 3c: Server session restored after skipHeadingRestore + failed switch
+  await run18fCase('3c server session restored to live heading A after skipHeadingRestore + failed switch', async () => {
+    const headings = [
+      { headId: '100', orderNo: '1', name: 'Head A' },
+      { headId: '200', orderNo: '2', name: 'Head B' },
+      { headId: '300', orderNo: '3', name: 'Head X' },
+    ];
+    const htmlA = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '100',
+      items: [{ headspecid: '8001', slNo: '1', specCode: '1.1', desc: 'Item A', qtyText: '2 nos', rateText: '@ 100.00', amount: 200 }],
+    });
+    const htmlB = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '200',
+      items: [{ headspecid: '9001', slNo: '1', specCode: '2.1', desc: 'Item B', qtyText: '5 nos', rateText: '@ 100.00', amount: 500 }],
+    });
+    const htmlX = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '300',
+      items: [{ headspecid: '9003', slNo: '1', specCode: '3.1', desc: 'Item X', qtyText: '4 nos', rateText: '@ 100.00', amount: 400 }],
+    });
+
+    let notifyXStarted;
+    const xStartedPromise = new Promise((r) => {
+      notifyXStarted = r;
+    });
+    let releaseXDev;
+    const xDevGate = new Promise((r) => {
+      releaseXDev = r;
+    });
+    let switchFailedAtCallIndex = -1;
+
+    const harness = createReModalHarness({
+      initialHtml: htmlA,
+      initialHeadId: '100',
+      postFormImpl: async (ep, params) => {
+        if (ep === 'change_re_heading.pro' && params && params.estHeadid === '300') {
+          return htmlX;
+        }
+        if (ep === 're_deviation_statement.pro' && params && params.estHeadId === '300') {
+          notifyXStarted();
+          await xDevGate;
+          return '<table id="pt-specifications"></table>';
+        }
+        if (ep === 'change_re_heading.pro' || ep === 're_deviation_statement.pro' || ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro' || ep === 'embookAE_pending_head.pro' || ep === 'mbook_pending_ae.pro') {
+          return '<table id="pt-specifications"></table>';
+        }
+        if (ep === 'showApprovedHeadingList.pro') return '<table id="pt-specifications2"></table>';
+        if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+        return '';
+      },
+      asyncBridgeImpl: async (action, payload) => {
+        if (action === 're:switchHeading' && String(payload.headId) === '200') {
+          switchFailedAtCallIndex = harness.postCalls.length;
+          return { ok: true, result: { ok: false, error: 'switch B failed' } };
+        }
+        return { ok: true, result: { ok: true } };
+      },
+    });
+
+    try {
+      await harness.seedHeadingCache('100', '1', 'Head A', htmlA);
+      await harness.seedHeadingCache('200', '2', 'Head B', htmlB);
+      harness.openModal();
+
+      // Wait for background pre-sync to start on uncached heading X (300)
+      await xStartedPromise;
+
+      // Trigger switch to B (aborts X with skipHeadingRestore), then release X and let switch B fail
+      harness.switchTo('200');
+      await new Promise((r) => setTimeout(r, 15));
+      releaseXDev();
+      await new Promise((r) => setTimeout(r, 50));
+
+      assert.ok(switchFailedAtCallIndex >= 0, 'Expected re:switchHeading(B) to execute');
+      const postFailureRestoreCalls = harness.postCalls
+        .slice(switchFailedAtCallIndex)
+        .filter((c) => c.ep === 'change_re_heading.pro' && c.params && c.params.estHeadid === '100');
+      assert.ok(
+        postFailureRestoreCalls.length >= 1,
+        'Expected change_re_heading.pro to be called for live heading A (100) after skipHeadingRestore + failed switch'
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  // Test 3d: diverged detects amount change & stale cache guard prevents overwriting B with A
+  await run18fCase('3d diverged detects amount change and guards against stale live DOM cache overwrite', async () => {
+    const headings = [
+      { headId: '100', orderNo: '1', name: 'Head A' },
+      { headId: '200', orderNo: '2', name: 'Head B' },
+    ];
+    const htmlA = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '100',
+      items: [{ headspecid: '8001', slNo: '1', specCode: '1.1', desc: 'Item A', qtyText: '2 nos', rateText: '@ 100.00', amount: 200 }],
+    });
+    const htmlBCached = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '200',
+      items: [{ headspecid: '9001', slNo: '1', specCode: '2.1', desc: 'Item B', qtyText: '5 nos', rateText: '@ 100.00', amount: 500 }],
+    });
+    const htmlBLiveUpdatedAmt = buildRePageHtml({
+      reEstId: '999',
+      headings,
+      activeHeadId: '200',
+      items: [{ headspecid: '9001', slNo: '1', specCode: '2.1', desc: 'Item B', qtyText: '5 nos', rateText: '@ 150.00', amount: 750 }],
+    });
+
+    // Sub-test 3d-1: amount changed (500 -> 750) with same qty (5) triggers diverged UI update
+    {
+      let h1;
+      h1 = createReModalHarness({
+        initialHtml: htmlA,
+        initialHeadId: '100',
+        asyncBridgeImpl: async (action, payload) => {
+          if (action === 're:switchHeading' && String(payload.headId) === '200') {
+            h1.setLivePageHtml(htmlBLiveUpdatedAmt, '200');
+            return { ok: true, result: { ok: true, curHeadId: '200' } };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+      try {
+        await h1.seedHeadingCache('100', '1', 'Head A', htmlA);
+        await h1.seedHeadingCache('200', '2', 'Head B', htmlBCached);
+        h1.openModal();
+
+        h1.switchTo('200');
+        await new Promise((r) => setTimeout(r, 40));
+
+        const amtCell = h1.doc.querySelector('tr[data-specid="9001"] .p3h-re-col-amt');
+        assert.ok(amtCell, 'Expected amount cell for 9001');
+        assert.ok(
+          amtCell.textContent.includes('750.00'),
+          `Expected modal amount cell to update to 750.00 when qty unchanged; got: ${amtCell.textContent}`
+        );
+      } finally {
+        h1.cleanup();
+      }
+    }
+
+    // Sub-test 3d-2: re:switchHeading('200') resolves while live DOM still reports A ('100') -> B cache is NOT overwritten
+    {
+      const h2 = createReModalHarness({
+        initialHtml: htmlA,
+        initialHeadId: '100',
+        asyncBridgeImpl: async (action, payload) => {
+          if (action === 're:switchHeading' && String(payload.headId) === '200') {
+            // Deliberately keep live DOM and curHeadId on '100' (A)
+            return { ok: true, result: { ok: true, curHeadId: '100' } };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+      try {
+        await h2.seedHeadingCache('100', '1', 'Head A', htmlA);
+        await h2.seedHeadingCache('200', '2', 'Head B', htmlBCached);
+        h2.openModal();
+
+        h2.switchTo('200');
+        await new Promise((r) => setTimeout(r, 40));
+
+        const snapB = h2.api.getCachedHeadingSpecSnapshot('999', '200');
+        assert.ok(snapB && Array.isArray(snapB.items) && snapB.items.length === 1, 'Expected snapshot for B');
+        assert.equal(
+          snapB.items[0].headspecid,
+          '9001',
+          `Expected B cache to retain B's item (9001), got ${snapB.items[0].headspecid}`
+        );
+      } finally {
+        h2.cleanup();
+      }
+    }
+  });
+
+  const failed18f = s18fResults.filter((r) => !r.ok);
+  if (failed18f.length > 0) {
+    const summary = failed18f.map((f) => `  - ${f.name}: ${f.error}`).join('\n');
+    assert.fail(`18.F failures (${failed18f.length}/${s18fResults.length}):\n${summary}`);
+  }
+}
+
+// 18.G Extra Item Heading (E1) & embookAE_pending_head.pro HTTP 500 graceful degradation
+{
+  const make18GDoc = () =>
+    parseMiniHtml(`
+      <div>
+        <ul id="pt-side-menu-full">
+          <li>
+            <span>work</span>
+            <ul>
+              <li>
+                <span>Composite Electrical Work[PWD/BLDG/EST/93382/2021_17_1_1]</span>
+                <ul>
+                  <li><a onclick="call_basicestimation('tok','237685685')">DPR</a></li>
+                  <li><a onclick="callembook('234144')">eMbook</a></li>
+                  <li><a onclick="callre('234307')">Revised Estimate</a></li>
+                </ul>
+              </li>
+            </ul>
+          </li>
+        </ul>
+        <div id="pt-heading">
+          <h6 class="heading">[ PWD/BLDG/EST/93382/2021_17_1_1/RE 3 ] Test Work</h6>
+        </div>
+        <div id="pt-parent">
+          <input type="hidden" id="estEditId" value="23021474307">
+          <div class="pt-left-est">
+            <div class="pt-number-scroll">
+              <a onclick="re_change_heading('231119132')" class="active">
+                <input type="hidden" id="headorderNo231119132" value="1">
+                <b class="num">1</b><span class="text">Electrification</span>
+              </a>
+              <a onclick="re_change_heading('2685552597')">
+                <input type="hidden" id="headorderNo2685552597" value="E1">
+                <b class="num">E1</b><span class="text">Extra items(Electrical)(Extra Item Heading)</span>
+              </a>
+            </div>
+          </div>
+          <div id="pt-slide-right">
+            <ul id="tabs">
+              <li class="pt-tab-right"><a id="updateMeasurementsMbook" onclick="updateREMbookMeasurements('2685432619')">Sync</a></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    `);
+
+  const mbPendingE1Html = `
+    <table id="pt-specifications">
+      <tr class="pt-sp-middle">
+        <td colspan="5" onclick="callnewmeasurementright_pending('9901','234144','77001')">Extra item E1.1</td>
+      </tr>
+      <tr><td colspan="3"><b>Total</b></td><td><b>4.00000</b></td><td><b>nos</b></td></tr>
+    </table>
+  `;
+
+  const dprListHtml18G =
+    '<table id="pt-specifications2"><tr class="pt-sp-top"><td>1</td><td>Electrification</td><td>500.00</td><td>500.00</td></tr></table>';
+
+  const make18GCache = () => ({
+    byHeadingKey: new Map(),
+    pendingAeByActivityId: new Map(),
+    pendingEntriesAeByActivityId: new Map(),
+    dprTotalsByDprEstId: new Map(),
+  });
+
+  // 18.G.1 embookAE_pending_head.pro HTTP 500 degrades to warning instead of aborting bundle
+  {
+    const cache = make18GCache();
+    const calls = [];
+    const res = await reBatch.fetchReHeadingHelperData({
+      doc: make18GDoc(),
+      bridgeCtx: { curHeadId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      contextOverride: {
+        headId: '2685552597',
+        headOrderNo: 'E1',
+        headingName: 'Extra items(Electrical)(Extra Item Heading)',
+      },
+      restoreCtx: { reEstId: '2685432619', headId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      forceRefresh: true,
+      cache,
+      postForm: async (ep, params) => {
+        calls.push({ ep, params });
+        if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+        if (ep === 'change_re_heading.pro') return '<div>ok</div>';
+        if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+        if (ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro') {
+          return '<table id="pt-specifications"></table>';
+        }
+        if (ep === 'showApprovedHeadingList.pro') return dprListHtml18G;
+        if (ep === 'mbook_pending_ae.pro') return mbPendingE1Html;
+        if (ep === 'embookAE_pending_head.pro') {
+          throw Object.assign(new Error('HTTP_500'), {
+            statusCode: 500,
+            endpoint: 'embookAE_pending_head.pro',
+          });
+        }
+        throw new Error('Unexpected endpoint: ' + ep);
+      },
+    });
+
+    assert.equal(res.ok, true, `18.G.1 expected res.ok === true, got error: ${res && res.error}`);
+    assert.ok(res.bundle, '18.G.1 expected truthy res.bundle');
+    const cacheKey = '2685432619|2685552597';
+    assert.equal(cache.byHeadingKey.has(cacheKey), true, '18.G.1 expected bundle cached in cache.byHeadingKey');
+    assert.ok(
+      Array.isArray(res.bundle.warnings) && res.bundle.warnings.length >= 1,
+      '18.G.1 expected warnings.length >= 1'
+    );
+    assert.ok(
+      res.bundle.warnings.some((w) => /e-?mbook|HTTP_500/i.test(String(w))),
+      `18.G.1 expected warning mentioning e-MBook / HTTP_500, got: ${JSON.stringify(res.bundle.warnings)}`
+    );
+    assert.ok(
+      calls.some((c) => c.ep === 'revised_estimation.pro') &&
+        calls.some((c) => c.ep === 'change_re_heading.pro'),
+      '18.G.1 expected restoreReSession (revised_estimation.pro + change_re_heading.pro) in finally'
+    );
+  }
+
+  // 18.G.2 Auth/session expiry errors STILL abort immediately without caching
+  {
+    const cache = make18GCache();
+    const res = await reBatch.fetchReHeadingHelperData({
+      doc: make18GDoc(),
+      bridgeCtx: { curHeadId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      contextOverride: {
+        headId: '2685552597',
+        headOrderNo: 'E1',
+        headingName: 'Extra items(Electrical)(Extra Item Heading)',
+      },
+      restoreCtx: { reEstId: '2685432619', headId: '231119132', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      forceRefresh: true,
+      cache,
+      postForm: async (ep) => {
+        if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="23021474307">';
+        if (ep === 'change_re_heading.pro') return '<div>ok</div>';
+        if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+        if (ep === 'showApprovedHeadSpecs.pro' || ep === 'approvedEstimationView.pro') {
+          return '<table id="pt-specifications"></table>';
+        }
+        if (ep === 'showApprovedHeadingList.pro') return dprListHtml18G;
+        if (ep === 'mbook_pending_ae.pro') return mbPendingE1Html;
+        if (ep === 'embookAE_pending_head.pro') {
+          throw new Error('SESSION_EXPIRED');
+        }
+        throw new Error('Unexpected endpoint: ' + ep);
+      },
+    });
+
+    assert.equal(res.ok, false, '18.G.2 expected res.ok === false');
+    assert.equal(res.sessionExpired, true, '18.G.2 expected res.sessionExpired === true');
+    const cacheKey = '2685432619|2685552597';
+    assert.equal(cache.byHeadingKey.has(cacheKey), false, '18.G.2 expected cache.byHeadingKey NOT to contain key');
+  }
+
+  // 18.G.3 buildReHelperRowModel & formatModalMbookCellHtml preserve Extra Item DPR 0 + Pending AE badge when embookAE_pending_head.pro failed
+  {
+    const bundleE1 = {
+      isExtraHead: true,
+      headOrderNo: 'E1',
+      context: { isExtraHead: true, headOrderNo: 'E1', headId: '2685552597' },
+      hasDevSource: false,
+      hasMbookSource: false,
+      mbookTotalsBySpecId: null,
+      mbookPendingBySpecId: new Map([['9901', { pendingQty: 4, entryCount: 1 }]]),
+    };
+    const item = {
+      headspecid: '9901',
+      slNo: 'E1.1',
+      specCode: '90.12.1.40',
+      qty: 18,
+      rate: 429,
+      amount: 7722,
+    };
+    const modelRes = reBatch.buildReHelperRowModel([item], bundleE1);
+    const rowModel = modelRes.bySpecId.get('9901');
+    assert.ok(rowModel, '18.G.3 expected row model for 9901');
+    assert.equal(rowModel.dprQty, 0, '18.G.3 expected dprQty === 0');
+    assert.equal(rowModel.origAmount, 0, '18.G.3 expected origAmount === 0');
+    assert.equal(rowModel.isExtraItem, true, '18.G.3 expected isExtraItem === true');
+    assert.equal(rowModel.hasPendingAe, true, '18.G.3 expected hasPendingAe === true');
+    assert.equal(rowModel.mbookPendingQty, 4, '18.G.3 expected mbookPendingQty === 4');
+    const mbookHtml = reBatch.formatModalMbookCellHtml(rowModel, '9901');
+    assert.match(
+      mbookHtml,
+      /p3h-re-mb-pending-btn/,
+      `18.G.3 expected formatModalMbookCellHtml to render p3h-re-mb-pending-btn, got: ${mbookHtml}`
+    );
   }
 }
 

@@ -2125,12 +2125,16 @@ th.p3h-th-drag-over {
 .p3h-re-row {
   border-bottom: 1px solid #f1f5f9;
   border-left: 3px solid transparent;
-  cursor: pointer;
   transition: background-color 0.15s ease, opacity 0.15s ease;
 }
 
 .p3h-re-row:hover {
   background: #f8fafc;
+}
+
+.p3h-re-cb,
+#p3h-re-header-cb {
+  cursor: pointer;
 }
 
 .p3h-re-row td {

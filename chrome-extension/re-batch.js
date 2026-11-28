@@ -306,6 +306,48 @@
     return null;
   }
 
+  function isExtraHeadingContext(obj) {
+    return Boolean(
+      obj &&
+        (obj.isExtraHead ||
+          /^E\d+$/i.test(String(obj.headOrderNo || obj.orderNo || '').trim()) ||
+          /\bextra\s+item\s+heading\b/i.test(String(obj.headingName || obj.name || '')))
+    );
+  }
+
+  function resolveHeadOrderNoForDoc(rootDoc, headId, explicitOrderNo) {
+    const explicit = String(explicitOrderNo || '').trim();
+    if (explicit) return explicit;
+    const hid = String(headId || '').trim();
+    if (hid && rootDoc && typeof rootDoc.querySelector === 'function') {
+      const hiddenVal = readInputValue(rootDoc.querySelector('#headorderNo' + hid));
+      if (hiddenVal) return hiddenVal;
+      if (typeof rootDoc.querySelectorAll === 'function') {
+        const links = rootDoc.querySelectorAll('.pt-left-est .pt-number-scroll a');
+        for (let i = 0; i < links.length; i++) {
+          const a = links[i];
+          const oc = typeof a.getAttribute === 'function' ? a.getAttribute('onclick') || '' : '';
+          if (parseHeadIdFromOnclick(oc) === hid) {
+            const numEl = typeof a.querySelector === 'function' ? a.querySelector('.num') : null;
+            const numTxt = cleanSingleLine(numEl ? numEl.textContent : '');
+            if (/^(?:E?\d+)$/i.test(numTxt)) return numTxt;
+          }
+        }
+      }
+      const activeLink = rootDoc.querySelector('.pt-left-est .pt-number-scroll a.active');
+      const activeOc =
+        activeLink && typeof activeLink.getAttribute === 'function'
+          ? activeLink.getAttribute('onclick') || ''
+          : '';
+      if (!activeOc || parseHeadIdFromOnclick(activeOc) === hid) {
+        const activeNumEl = rootDoc.querySelector('.pt-left-est .pt-number-scroll a.active .num');
+        const numTxt = cleanSingleLine(activeNumEl ? activeNumEl.textContent : '');
+        if (/^(?:E?\d+)$/i.test(numTxt)) return numTxt;
+      }
+    }
+    return hid ? '1' : '';
+  }
+
   /**
    * Resolves the active RE identifiers (`reEstId`, `headId`, `headOrderNo`, `estEditId`)
    * and matching sidebar work activity (`activityId`, `dprEstId`, `estMainId`).
@@ -338,16 +380,7 @@
     }
 
     const headId = String(ctx.curHeadId || extracted.headId || '').trim();
-    let headOrderNo = String(ctx.headOrderNo || '').trim();
-    if (!headOrderNo && headId && rootDoc && typeof rootDoc.querySelector === 'function') {
-      headOrderNo = readInputValue(rootDoc.querySelector('#headorderNo' + headId));
-    }
-    if (!headOrderNo && rootDoc && typeof rootDoc.querySelector === 'function') {
-      const activeNumEl = rootDoc.querySelector('.pt-left-est .pt-number-scroll a.active .num');
-      const numTxt = cleanSingleLine(activeNumEl ? activeNumEl.textContent : '');
-      if (/^\d+$/.test(numTxt)) headOrderNo = numTxt;
-    }
-    if (!headOrderNo && headId) headOrderNo = '1';
+    const headOrderNo = resolveHeadOrderNoForDoc(rootDoc, headId, ctx.headOrderNo);
 
     let headingBannerText = '';
     if (rootDoc && typeof rootDoc.querySelector === 'function') {
@@ -363,7 +396,9 @@
       headId,
       headOrderNo,
       headingName: extracted.headingName,
-      isExtraHead: extracted.isExtraHead,
+      isExtraHead: Boolean(
+        extracted.isExtraHead || isExtraHeadingContext({ headOrderNo, headingName: extracted.headingName })
+      ),
       reEstimateCode,
       baseEstimateCode,
       activityId:
@@ -434,7 +469,8 @@
       if (!headId || seen.has(headId)) continue;
       seen.add(headId);
       const numEl = typeof a.querySelector === 'function' ? a.querySelector('.num') : null;
-      let orderNo = cleanSingleLine(numEl ? numEl.textContent : '');
+      const numTxt = cleanSingleLine(numEl ? numEl.textContent : '');
+      let orderNo = /^(?:E?\d+)$/i.test(numTxt) ? numTxt : '';
       if (!orderNo && typeof rootDoc.getElementById === 'function') {
         const orderInput = rootDoc.getElementById('headorderNo' + headId);
         if (orderInput) {
@@ -2276,6 +2312,7 @@
       src.mbookPendingBySpecId instanceof Map ? src.mbookPendingBySpecId : null;
     const hasDevSource = Boolean(src.hasDevSource || devBySpecId.size > 0 || devBySlAndCode.size > 0);
     const hasMbookSource = Boolean(src.hasMbookSource || mbookTotalsBySpecId !== null);
+    const isExtraHeadCtx = isExtraHeadingContext(src.context) || isExtraHeadingContext(src);
 
     const rows = [];
     const bySpecId = new Map();
@@ -2288,8 +2325,13 @@
       const dev = devBySpecId.get(sid) || devBySlAndCode.get(`${it.slNo}|${it.specCode}`) || null;
 
       let dprQty = null;
+      let origAmount = dev ? dev.origAmount : null;
       if (dev && dev.dprQty !== null) dprQty = roundQty(dev.dprQty);
       else if (dprQtyBySpecId.has(sid)) dprQty = roundQty(dprQtyBySpecId.get(sid));
+      else if (!dev && isExtraHeadCtx) {
+        dprQty = 0;
+        origAmount = 0;
+      }
 
       const reExecutedQty = dev && dev.reExecutedQty !== null ? roundQty(dev.reExecutedQty) : null;
       const reTbeQty = dev && dev.reTbeQty !== null ? roundQty(dev.reTbeQty) : null;
@@ -2301,17 +2343,17 @@
       let mbookPendingCount = 0;
       let mbookAcceptedQty = null;
 
+      if (mbookPendingBySpecId instanceof Map) {
+        const pendObj = mbookPendingBySpecId.has(sid) ? mbookPendingBySpecId.get(sid) : null;
+        mbookPendingQty = pendObj ? roundQty(pendObj.pendingQty) : 0;
+        mbookPendingCount = pendObj ? Number(pendObj.entryCount) || 0 : 0;
+      }
+
       if (hasMbookSource) {
         mbookTotalQty =
           mbookTotalsBySpecId && mbookTotalsBySpecId.has(sid)
             ? roundQty(mbookTotalsBySpecId.get(sid))
             : 0;
-        const pendObj =
-          mbookPendingBySpecId && mbookPendingBySpecId.has(sid)
-            ? mbookPendingBySpecId.get(sid)
-            : null;
-        mbookPendingQty = pendObj ? roundQty(pendObj.pendingQty) : 0;
-        mbookPendingCount = pendObj ? Number(pendObj.entryCount) || 0 : 0;
         mbookAcceptedQty = roundQty(mbookTotalQty - mbookPendingQty);
       }
 
@@ -2321,14 +2363,16 @@
       const effAccepted = mbookAcceptedQty !== null ? mbookAcceptedQty : effExec;
 
       const isExtraItem =
-        dprQty !== null && Math.abs(effDpr) <= QTY_EPS && (reTotalQty > QTY_EPS || hasDevSource);
+        dprQty !== null &&
+        Math.abs(effDpr) <= QTY_EPS &&
+        (reTotalQty > QTY_EPS || hasDevSource || isExtraHeadCtx);
       const isDoubledTbe =
         dprQty !== null &&
         effDpr > QTY_EPS &&
         effExec > QTY_EPS &&
         reTbeQty !== null &&
         Math.abs(effTbe - effDpr) <= QTY_EPS;
-      const hasPendingAe = Math.abs(mbookPendingQty) > QTY_EPS;
+      const hasPendingAe = mbookPendingCount > 0 || Math.abs(mbookPendingQty) > QTY_EPS;
       const hasUnsyncedMbook =
         hasMbookSource &&
         reExecutedQty !== null &&
@@ -2350,7 +2394,7 @@
       const row = {
         headspecid: sid,
         dprQty,
-        origAmount: dev ? dev.origAmount : null,
+        origAmount,
         reExecutedQty,
         reTbeQty,
         reTotalQty,
@@ -2551,6 +2595,7 @@
 
   const helperCache = {
     byHeadingKey: new Map(),
+    specByHeadingKey: new Map(),
     pendingAeByActivityId: new Map(),
     pendingEntriesAeByActivityId: new Map(),
     dprTotalsByDprEstId: new Map(),
@@ -2558,6 +2603,78 @@
 
   function makeHelperCacheKey(reEstId, headId) {
     return `${String(reEstId || '').trim()}|${String(headId || '').trim()}`;
+  }
+
+  function cloneSpecSnapshot(extractedObj, pageTotalsObj) {
+    if (!extractedObj || !Array.isArray(extractedObj.items)) return null;
+    return {
+      headId: String(extractedObj.headId || ''),
+      headingName: String(extractedObj.headingName || ''),
+      isExtraHead: Boolean(extractedObj.isExtraHead),
+      items: extractedObj.items.map((it) => ({ ...it })),
+      pageTotals: pageTotalsObj
+        ? {
+            ...pageTotalsObj,
+            specHeadIds: Array.isArray(pageTotalsObj.specHeadIds)
+              ? pageTotalsObj.specHeadIds.slice()
+              : [],
+          }
+        : null,
+      cachedAt: Date.now(),
+    };
+  }
+
+  function pruneMapByEstimatePrefix(map, keepPrefix) {
+    if (!(map instanceof Map) || !keepPrefix || map.size <= 40) return;
+    for (const k of Array.from(map.keys())) {
+      if (typeof k === 'string' && !k.startsWith(keepPrefix)) {
+        map.delete(k);
+      }
+    }
+  }
+
+  function upsertCachedHeadingSpecSnapshot(reEstId, headId, extractedObj, pageTotalsObj, cacheObj) {
+    const cache = cacheObj || helperCache;
+    const key = makeHelperCacheKey(reEstId, headId);
+    if (!String(reEstId || '').trim() || !String(headId || '').trim()) return null;
+    const snap = cloneSpecSnapshot(
+      extractedObj
+        ? {
+            ...extractedObj,
+            headId: String(extractedObj.headId || headId || ''),
+          }
+        : null,
+      pageTotalsObj
+    );
+    if (!snap) return null;
+    if (!(cache.specByHeadingKey instanceof Map)) {
+      cache.specByHeadingKey = new Map();
+    }
+    cache.specByHeadingKey.set(key, snap);
+    if (cache === helperCache) {
+      pruneMapByEstimatePrefix(cache.specByHeadingKey, `${String(reEstId).trim()}|`);
+    }
+    if (cache.byHeadingKey instanceof Map && cache.byHeadingKey.has(key)) {
+      const existing = cache.byHeadingKey.get(key);
+      if (existing) {
+        existing.specSnapshot = snap;
+        if (snap.pageTotals) existing.pageTotals = snap.pageTotals;
+      }
+    }
+    return snap;
+  }
+
+  function getCachedHeadingSpecSnapshot(reEstId, headId, cacheObj) {
+    const cache = cacheObj || helperCache;
+    const key = makeHelperCacheKey(reEstId, headId);
+    if (cache.specByHeadingKey instanceof Map && cache.specByHeadingKey.has(key)) {
+      return cache.specByHeadingKey.get(key) || null;
+    }
+    if (cache.byHeadingKey instanceof Map && cache.byHeadingKey.has(key)) {
+      const b = cache.byHeadingKey.get(key);
+      return (b && b.specSnapshot) || null;
+    }
+    return null;
   }
 
   function extractEstEditIdFromHtml(html) {
@@ -2572,25 +2689,31 @@
    * Restores the active PRICE 3.0 Revised Estimate server-side session context after calling
    * deviation, DPR, or e-MBook endpoints. Best-effort unless auth fails.
    */
-  async function restoreReSession(ctx, postForm, doc, onStatus) {
+  async function restoreReSession(ctx, postForm, doc, onStatus, opts) {
     if (!ctx || typeof postForm !== 'function') return;
     try {
       if (typeof onStatus === 'function') onStatus('Restoring RE session...');
       if (ctx.reEstId) {
         const reHtml = await postForm('revised_estimation.pro', { estid: ctx.reEstId }, true);
         const nextEditId = extractEstEditIdFromHtml(reHtml);
-        if (nextEditId && doc && typeof doc.getElementById === 'function') {
-          const editEl = doc.getElementById('estEditId');
+        if (nextEditId && doc) {
+          const editEl =
+            typeof doc.getElementById === 'function'
+              ? doc.getElementById('estEditId')
+              : typeof doc.querySelector === 'function'
+              ? doc.querySelector('#estEditId')
+              : null;
           if (editEl && 'value' in editEl) editEl.value = nextEditId;
           ctx.estEditId = nextEditId;
         }
       }
+      if (opts && opts.onlyEnterReMode) return;
       if (ctx.headId) {
         await postForm(
           'change_re_heading.pro',
           {
             estHeadid: ctx.headId,
-            headorderNo: ctx.headOrderNo || '1',
+            headorderNo: resolveHeadOrderNoForDoc(doc, ctx.headId, ctx.headOrderNo) || '1',
             issimilarspec: 'F',
           },
           true
@@ -2671,7 +2794,24 @@
         ? ((r) => (r && r.ok && r.result) || {})(extractor.syncBridgeCall('re:getContext', {}))
         : {};
 
-    const ctx = Object.assign(resolveReWorkContext(doc, bridgeCtx), opts.contextOverride || {});
+    const baseCtx = resolveReWorkContext(doc, bridgeCtx);
+    const ctx = Object.assign({}, baseCtx, opts.contextOverride || {});
+    if (opts.contextOverride && opts.contextOverride.headId && !opts.contextOverride.headOrderNo) {
+      ctx.headOrderNo = resolveHeadOrderNoForDoc(doc, ctx.headId, '');
+    }
+    if (
+      opts.contextOverride &&
+      opts.contextOverride.isExtraHead === undefined &&
+      opts.contextOverride.headId &&
+      String(opts.contextOverride.headId) !== String(baseCtx.headId)
+    ) {
+      ctx.isExtraHead = isExtraHeadingContext({
+        headOrderNo: ctx.headOrderNo,
+        headingName: ctx.headingName,
+      });
+    } else if (!ctx.isExtraHead) {
+      ctx.isExtraHead = isExtraHeadingContext(ctx);
+    }
     if (ctx.hasMeasurementFormOpen) {
       return {
         ok: false,
@@ -2684,34 +2824,119 @@
     }
 
     const cacheKey = makeHelperCacheKey(ctx.reEstId, ctx.headId);
+    const shouldAbort = typeof opts.shouldAbort === 'function' ? opts.shouldAbort : null;
+    const shouldSkipHeadingRestore =
+      typeof opts.shouldSkipHeadingRestore === 'function' ? opts.shouldSkipHeadingRestore : null;
+    const parseHtmlDoc = (rawHtml) => {
+      if (typeof opts.parseHtml === 'function') return opts.parseHtml(rawHtml);
+      if (typeof DOMParser !== 'undefined') return new DOMParser().parseFromString(rawHtml, 'text/html');
+      return null;
+    };
+
     if (!opts.forceRefresh && cache.byHeadingKey.has(cacheKey)) {
       const cachedBundle = cache.byHeadingKey.get(cacheKey);
-      cachedBundle.pageTotals = extractRePageTotalsFromDoc(doc, ctx.headId);
+      const cachedSnap =
+        cachedBundle.specSnapshot || getCachedHeadingSpecSnapshot(ctx.reEstId, ctx.headId, cache);
+      if (cachedSnap) cachedBundle.specSnapshot = cachedSnap;
+      cachedBundle.pageTotals =
+        (cachedSnap && cachedSnap.pageTotals) || extractRePageTotalsFromDoc(doc, ctx.headId);
       cachedBundle.dprTotals =
         (ctx.dprEstId &&
           cache.dprTotalsByDprEstId instanceof Map &&
           cache.dprTotalsByDprEstId.get(ctx.dprEstId)) ||
         cachedBundle.dprTotals ||
         null;
-      return { ok: true, fromCache: true, context: ctx, bundle: cachedBundle };
+      if (!opts.prefetchSpecHtml || cachedBundle.specSnapshot || !ctx.headId) {
+        return { ok: true, fromCache: true, context: ctx, bundle: cachedBundle };
+      }
     }
 
     let didMutateSession = false;
     let sessionExpired = false;
     let aborted = false;
-    const shouldAbort = typeof opts.shouldAbort === 'function' ? opts.shouldAbort : null;
+    let prefetchedSpecSnapshot = getCachedHeadingSpecSnapshot(ctx.reEstId, ctx.headId, cache);
     let devParsed = { ok: false, items: [], bySpecId: new Map(), bySlAndCode: new Map() };
     let dprFallback = { ok: true, dprQtyBySpecId: new Map() };
     let dprTotals = null;
     let mbTotals = { ok: false, totalsBySpecId: new Map() };
     let mbPending = { ok: false, pendingBySpecId: new Map(), entriesBySpecId: new Map() };
     const warnings = [];
+    const handleNonFatalSubFetchError = (label, err) => {
+      if (isSessionAuthError(err)) {
+        sessionExpired = true;
+        throw err;
+      }
+      const detail =
+        err && (err.detail || err.message) ? String(err.detail || err.message) : 'request failed';
+      warnings.push(`${label} unavailable (${detail})`);
+    };
 
     try {
       if (shouldAbort && shouldAbort()) {
         aborted = true;
         return { ok: false, aborted: true };
       }
+
+      if (opts.prefetchSpecHtml && !prefetchedSpecSnapshot && ctx.headId) {
+        onStatus('Pre-fetching heading items...');
+        didMutateSession = true;
+        try {
+          const specHtml = await postForm(
+            'change_re_heading.pro',
+            {
+              estHeadid: ctx.headId,
+              headorderNo: resolveHeadOrderNoForDoc(doc, ctx.headId, ctx.headOrderNo) || '1',
+              issimilarspec: 'F',
+            },
+            true
+          );
+          const specJson = checkJsonSessionOrEmpty(String(specHtml == null ? '' : specHtml).trim());
+          if (specJson && specJson.kind === 'session_expired') {
+            sessionExpired = true;
+            throw new Error('SESSION_EXPIRED');
+          }
+          const parsedSpecDoc = parseHtmlDoc(String(specHtml || ''));
+          if (
+            parsedSpecDoc &&
+            typeof parsedSpecDoc.querySelector === 'function' &&
+            parsedSpecDoc.querySelector('#pt-specifications')
+          ) {
+            const rawEx = extractReSpecItems(parsedSpecDoc);
+            const normEx = {
+              ...rawEx,
+              headId: rawEx.headId || String(ctx.headId || ''),
+              headingName: rawEx.headingName || String(ctx.headingName || ''),
+            };
+            const rawTot = extractRePageTotalsFromDoc(parsedSpecDoc, ctx.headId);
+            const normTot = rawTot && rawTot.ok ? rawTot : extractRePageTotalsFromDoc(doc, ctx.headId);
+            prefetchedSpecSnapshot = upsertCachedHeadingSpecSnapshot(
+              ctx.reEstId,
+              ctx.headId,
+              normEx,
+              normTot,
+              cache
+            );
+          }
+        } catch (subErr) {
+          handleNonFatalSubFetchError('Heading items pre-fetch', subErr);
+        }
+        if (shouldAbort && shouldAbort()) {
+          aborted = true;
+          return { ok: false, aborted: true };
+        }
+      }
+
+      if (!opts.forceRefresh && cache.byHeadingKey.has(cacheKey)) {
+        const cachedBundle = cache.byHeadingKey.get(cacheKey);
+        if (prefetchedSpecSnapshot) {
+          cachedBundle.specSnapshot = prefetchedSpecSnapshot;
+          if (prefetchedSpecSnapshot.pageTotals) {
+            cachedBundle.pageTotals = prefetchedSpecSnapshot.pageTotals;
+          }
+        }
+        return { ok: true, fromCache: false, context: ctx, bundle: cachedBundle };
+      }
+
       if (ctx.reEstId && !ctx.activityId) {
         onStatus('Resolving work activity...');
         didMutateSession = true;
@@ -2739,36 +2964,64 @@
           }
           warnings.push('Could not resolve work activity from basic details');
         }
+        if (shouldAbort && shouldAbort()) {
+          aborted = true;
+          return { ok: false, aborted: true };
+        }
       }
 
-      if (!ctx.isExtraHead && ctx.reEstId) {
+      if (!isExtraHeadingContext(ctx) && ctx.reEstId) {
+        if (shouldAbort && shouldAbort()) {
+          aborted = true;
+          return { ok: false, aborted: true };
+        }
         onStatus('Loading RE deviation & DPR...');
         didMutateSession = true;
-        const devHtml = await postForm(
-          're_deviation_statement.pro',
-          { estid: ctx.reEstId, estHeadId: ctx.headId || '' },
-          true
-        );
-        devParsed = parseReDeviationStatementHtml(devHtml);
-        if (devParsed.sessionExpired) {
-          sessionExpired = true;
-          throw new Error('SESSION_EXPIRED');
+        try {
+          const devHtml = await postForm(
+            're_deviation_statement.pro',
+            { estid: ctx.reEstId, estHeadId: ctx.headId || '' },
+            true
+          );
+          devParsed = parseReDeviationStatementHtml(devHtml);
+          if (devParsed.sessionExpired) {
+            sessionExpired = true;
+            throw new Error('SESSION_EXPIRED');
+          }
+          if (!devParsed.ok) warnings.push(devParsed.error || 'Deviation load failed');
+        } catch (subErr) {
+          handleNonFatalSubFetchError('RE deviation', subErr);
         }
-        if (!devParsed.ok) warnings.push(devParsed.error || 'Deviation load failed');
+        if (shouldAbort && shouldAbort()) {
+          aborted = true;
+          return { ok: false, aborted: true };
+        }
       }
 
-      if ((!devParsed.ok || devParsed.items.length === 0) && ctx.dprEstId) {
+      if (!isExtraHeadingContext(ctx) && (!devParsed.ok || devParsed.items.length === 0) && ctx.dprEstId) {
+        if (shouldAbort && shouldAbort()) {
+          aborted = true;
+          return { ok: false, aborted: true };
+        }
         onStatus('Loading DPR estimate...');
         didMutateSession = true;
-        const dprEndpoint = ctx.headId ? 'showApprovedHeadSpecs.pro' : 'approvedEstimationView.pro';
-        const dprParams = ctx.headId
-          ? { estId: ctx.dprEstId, estHeadId: ctx.headId }
-          : { estId: ctx.dprEstId };
-        const dprHtml = await postForm(dprEndpoint, dprParams, true);
-        dprFallback = parseApprovedDprSpecsHtml(dprHtml);
-        if (dprFallback.sessionExpired) {
-          sessionExpired = true;
-          throw new Error('SESSION_EXPIRED');
+        try {
+          const dprEndpoint = ctx.headId ? 'showApprovedHeadSpecs.pro' : 'approvedEstimationView.pro';
+          const dprParams = ctx.headId
+            ? { estId: ctx.dprEstId, estHeadId: ctx.headId }
+            : { estId: ctx.dprEstId };
+          const dprHtml = await postForm(dprEndpoint, dprParams, true);
+          dprFallback = parseApprovedDprSpecsHtml(dprHtml);
+          if (dprFallback.sessionExpired) {
+            sessionExpired = true;
+            throw new Error('SESSION_EXPIRED');
+          }
+        } catch (subErr) {
+          handleNonFatalSubFetchError('DPR specs', subErr);
+        }
+        if (shouldAbort && shouldAbort()) {
+          aborted = true;
+          return { ok: false, aborted: true };
         }
       }
 
@@ -2776,31 +3029,43 @@
         if (!opts.forceRefresh && cache.dprTotalsByDprEstId.has(ctx.dprEstId)) {
           dprTotals = cache.dprTotalsByDprEstId.get(ctx.dprEstId);
         } else {
+          if (shouldAbort && shouldAbort()) {
+            aborted = true;
+            return { ok: false, aborted: true };
+          }
           onStatus('Loading Original DPR totals...');
           didMutateSession = true;
-          let dprListHtml = await postForm('showApprovedHeadingList.pro', { estId: ctx.dprEstId }, true);
-          let parsedDprTotals = parseApprovedDprHeadingTotalsHtml(dprListHtml);
-          if (parsedDprTotals.sessionExpired) {
-            sessionExpired = true;
-            throw new Error('SESSION_EXPIRED');
-          }
-          if (!parsedDprTotals.ok) {
-            const primeHtml = await postForm('approvedEstimationView.pro', { estId: ctx.dprEstId }, true);
-            const primeJson = checkJsonSessionOrEmpty(String(primeHtml == null ? '' : primeHtml).trim());
-            if (primeJson && primeJson.kind === 'session_expired') {
-              sessionExpired = true;
-              throw new Error('SESSION_EXPIRED');
-            }
-            dprListHtml = await postForm('showApprovedHeadingList.pro', { estId: ctx.dprEstId }, true);
-            parsedDprTotals = parseApprovedDprHeadingTotalsHtml(dprListHtml);
+          try {
+            let dprListHtml = await postForm('showApprovedHeadingList.pro', { estId: ctx.dprEstId }, true);
+            let parsedDprTotals = parseApprovedDprHeadingTotalsHtml(dprListHtml);
             if (parsedDprTotals.sessionExpired) {
               sessionExpired = true;
               throw new Error('SESSION_EXPIRED');
             }
+            if (!parsedDprTotals.ok) {
+              const primeHtml = await postForm('approvedEstimationView.pro', { estId: ctx.dprEstId }, true);
+              const primeJson = checkJsonSessionOrEmpty(String(primeHtml == null ? '' : primeHtml).trim());
+              if (primeJson && primeJson.kind === 'session_expired') {
+                sessionExpired = true;
+                throw new Error('SESSION_EXPIRED');
+              }
+              dprListHtml = await postForm('showApprovedHeadingList.pro', { estId: ctx.dprEstId }, true);
+              parsedDprTotals = parseApprovedDprHeadingTotalsHtml(dprListHtml);
+              if (parsedDprTotals.sessionExpired) {
+                sessionExpired = true;
+                throw new Error('SESSION_EXPIRED');
+              }
+            }
+            if (parsedDprTotals.ok) {
+              dprTotals = parsedDprTotals;
+              cache.dprTotalsByDprEstId.set(ctx.dprEstId, dprTotals);
+            }
+          } catch (subErr) {
+            handleNonFatalSubFetchError('Original DPR totals', subErr);
           }
-          if (parsedDprTotals.ok) {
-            dprTotals = parsedDprTotals;
-            cache.dprTotalsByDprEstId.set(ctx.dprEstId, dprTotals);
+          if (shouldAbort && shouldAbort()) {
+            aborted = true;
+            return { ok: false, aborted: true };
           }
         }
       }
@@ -2812,21 +3077,25 @@
         }
         onStatus('Loading e-MBook totals...');
         didMutateSession = true;
-        const mbHtml = await postForm(
-          'embookAE_pending_head.pro',
-          {
-            activityid: ctx.activityId,
-            headOrder: ctx.headOrderNo || '1',
-            estHeadId: ctx.headId,
-          },
-          true
-        );
-        mbTotals = parseEmbookSpecTotalsHtml(mbHtml);
-        if (mbTotals.sessionExpired) {
-          sessionExpired = true;
-          throw new Error('SESSION_EXPIRED');
+        try {
+          const mbHtml = await postForm(
+            'embookAE_pending_head.pro',
+            {
+              activityid: ctx.activityId,
+              headOrder: ctx.headOrderNo || '1',
+              estHeadId: ctx.headId,
+            },
+            true
+          );
+          mbTotals = parseEmbookSpecTotalsHtml(mbHtml);
+          if (mbTotals.sessionExpired) {
+            sessionExpired = true;
+            throw new Error('SESSION_EXPIRED');
+          }
+          if (!mbTotals.ok) warnings.push(mbTotals.error || 'e-MBook totals load failed');
+        } catch (subErr) {
+          handleNonFatalSubFetchError('e-MBook totals', subErr);
         }
-        if (!mbTotals.ok) warnings.push(mbTotals.error || 'e-MBook totals load failed');
       } else if (!ctx.activityId) {
         warnings.push('No e-MBook activity linked to this work');
       }
@@ -2849,19 +3118,23 @@
         } else {
           onStatus('Checking AE MBook inbox...');
           didMutateSession = true;
-          const pendHtml = await postForm('mbook_pending_ae.pro', { activityid: ctx.activityId }, true);
-          mbPending = parseMbookPendingAeHtml(pendHtml);
-          if (mbPending.sessionExpired) {
-            sessionExpired = true;
-            throw new Error('SESSION_EXPIRED');
-          }
-          if (mbPending.ok) {
-            cache.pendingAeByActivityId.set(ctx.activityId, mbPending.pendingBySpecId);
-            if (cache.pendingEntriesAeByActivityId instanceof Map) {
-              cache.pendingEntriesAeByActivityId.set(ctx.activityId, mbPending.entriesBySpecId);
+          try {
+            const pendHtml = await postForm('mbook_pending_ae.pro', { activityid: ctx.activityId }, true);
+            mbPending = parseMbookPendingAeHtml(pendHtml);
+            if (mbPending.sessionExpired) {
+              sessionExpired = true;
+              throw new Error('SESSION_EXPIRED');
             }
-          } else {
-            warnings.push(mbPending.error || 'AE pending MBook check failed');
+            if (mbPending.ok) {
+              cache.pendingAeByActivityId.set(ctx.activityId, mbPending.pendingBySpecId);
+              if (cache.pendingEntriesAeByActivityId instanceof Map) {
+                cache.pendingEntriesAeByActivityId.set(ctx.activityId, mbPending.entriesBySpecId);
+              }
+            } else {
+              warnings.push(mbPending.error || 'AE pending MBook check failed');
+            }
+          } catch (subErr) {
+            handleNonFatalSubFetchError('AE pending inbox', subErr);
           }
         }
       }
@@ -2879,12 +3152,23 @@
     } finally {
       if (didMutateSession && !sessionExpired) {
         const restoreTarget = opts.restoreCtx || ctx;
-        await restoreReSession(restoreTarget, postForm, doc, onStatus);
+        const skipRestore = Boolean(
+          aborted && shouldSkipHeadingRestore && shouldSkipHeadingRestore()
+        );
+        await restoreReSession(
+          restoreTarget,
+          postForm,
+          doc,
+          onStatus,
+          skipRestore ? { onlyEnterReMode: true } : undefined
+        );
       }
     }
     if (aborted) return { ok: false, aborted: true };
 
-    const pageTotals = extractRePageTotalsFromDoc(doc, ctx.headId);
+    const pageTotals =
+      (prefetchedSpecSnapshot && prefetchedSpecSnapshot.pageTotals) ||
+      extractRePageTotalsFromDoc(doc, ctx.headId);
 
     const bundle = {
       cacheKey,
@@ -2903,10 +3187,14 @@
         mbPending.ok && mbPending.entriesBySpecId instanceof Map
           ? mbPending.entriesBySpecId
           : new Map(),
+      specSnapshot: prefetchedSpecSnapshot || null,
       warnings,
     };
 
     cache.byHeadingKey.set(cacheKey, bundle);
+    if (cache === helperCache && String(ctx.reEstId || '').trim()) {
+      pruneMapByEstimatePrefix(cache.byHeadingKey, `${String(ctx.reEstId).trim()}|`);
+    }
     return { ok: true, fromCache: false, context: ctx, bundle };
   }
 
@@ -4392,6 +4680,14 @@
           `<span class="p3h-re-qchip p3h-re-qchip-muted" title="No entries recorded in e-MBook">MBook: 0</span>`
         );
       }
+    } else if (model.hasPendingAe) {
+      chips.push(
+        `<span class="p3h-re-qchip p3h-re-qchip-pending" title="Pending AE Check-Measurement (${model.mbookPendingCount}): ${escapeHtml(
+          formatQty(model.mbookPendingQty)
+        )} (e-MBook totals unavailable)">AE Pending: ${escapeHtml(
+          formatQty(model.mbookPendingQty)
+        )}</span>`
+      );
     }
 
     if (model.reExecutedQty !== null || model.reTbeQty !== null) {
@@ -4499,6 +4795,179 @@
     return rendered;
   }
 
+  function applyOptimisticRePagePatch(rootDoc, patchOpts) {
+    if (!rootDoc || typeof rootDoc.querySelector !== 'function' || !patchOpts) {
+      return { patched: false, reason: 'invalid_args' };
+    }
+    const targetHeadId = String(patchOpts.headId || '').trim();
+    const liveEx = extractReSpecItems(rootDoc);
+    if (targetHeadId && liveEx.headId && String(liveEx.headId) !== targetHeadId) {
+      return { patched: false, reason: 'head_mismatch' };
+    }
+
+    const table = rootDoc.querySelector('#pt-specifications');
+    const itemsList = Array.isArray(patchOpts.items) ? patchOpts.items : [];
+    let totalPatchedDelta = 0;
+
+    if (table) {
+      for (let i = 0; i < itemsList.length; i++) {
+        const item = itemsList[i];
+        if (!item || !item.headspecid || item.isBgFix) continue;
+        const sid = String(item.headspecid);
+        const topRow =
+          (typeof rootDoc.getElementById === 'function' && rootDoc.getElementById('td-' + sid)) ||
+          rootDoc.querySelector('#td-' + sid);
+        if (!topRow) continue;
+
+        const blockRows = collectSpecBlockRows(table, topRow, sid);
+        const allBottomRows = blockRows.filter(
+          (r) =>
+            hasClass(r, 'pt-sp-bottom') ||
+            (typeof r.querySelector === 'function' && Boolean(r.querySelector('span.amount-single')))
+        );
+        if (allBottomRows.length !== 1 || hasClass(topRow, 'bg-fix') || hasClass(allBottomRows[0], 'bg-fix')) {
+          continue;
+        }
+        const trBottom = allBottomRows[0];
+        const bottomTds =
+          typeof trBottom.querySelectorAll === 'function'
+            ? Array.from(trBottom.querySelectorAll('td'))
+            : Array.isArray(trBottom.children)
+            ? trBottom.children
+            : [];
+        const qtyTd = bottomTds[0] || (trBottom.children && trBottom.children[0]) || null;
+        const amtEl =
+          (typeof trBottom.querySelector === 'function' ? trBottom.querySelector('.amount-single') : null) ||
+          bottomTds[2] ||
+          null;
+        const oldDomAmt = amtEl ? parseAmountNumber(amtEl.textContent) : 0;
+
+        if (qtyTd) {
+          const spans =
+            typeof qtyTd.querySelectorAll === 'function' ? Array.from(qtyTd.querySelectorAll('span')) : [];
+          const unitStr =
+            spans.length >= 2
+              ? cleanSingleLine(spans[spans.length - 1].textContent)
+              : extractQtyUnit(item.qtyText || '');
+          const qNum = Number.isFinite(Number(item.qty)) ? roundQty3(item.qty) : 0;
+          const qtyStr =
+            qNum === 0
+              ? '0.0'
+              : Number.isInteger(qNum)
+              ? qNum.toFixed(1)
+              : String(qNum);
+          qtyTd.innerHTML = unitStr
+            ? `<span>${escapeHtml(qtyStr)}</span> <span>${escapeHtml(unitStr)}</span>`
+            : `<span>${escapeHtml(qtyStr)}</span>`;
+        }
+
+        const nextAmt = Number.isFinite(Number(item.amount))
+          ? Math.round(Number(item.amount) * 100) / 100
+          : null;
+        if (amtEl && nextAmt !== null) {
+          const hasRicon =
+            typeof amtEl.querySelector === 'function' ? Boolean(amtEl.querySelector('.ricon')) : false;
+          amtEl.innerHTML = `${hasRicon ? '<span class="ricon">₹</span>' : '₹'}${escapeHtml(
+            nextAmt.toFixed(2)
+          )}`;
+          totalPatchedDelta += nextAmt - oldDomAmt;
+        }
+      }
+    }
+
+    const tbl2 = rootDoc.querySelector('#pt-specifications2');
+    const trHead =
+      targetHeadId && tbl2
+        ? (typeof rootDoc.getElementById === 'function' && rootDoc.getElementById('tr-' + targetHeadId)) ||
+          tbl2.querySelector('#tr-' + targetHeadId)
+        : null;
+    const roundedDelta = Math.round(totalPatchedDelta * 100) / 100;
+
+    if (trHead && Number.isFinite(roundedDelta) && Math.abs(roundedDelta) >= 0.005) {
+      const tds =
+        typeof trHead.querySelectorAll === 'function' ? Array.from(trHead.querySelectorAll('td')) : [];
+      const amtTd = tds.length >= 5 ? tds[3] : tds[2];
+      const inputs =
+        typeof trHead.querySelectorAll === 'function' ? Array.from(trHead.querySelectorAll('input')) : [];
+      const inp =
+        inputs.find(
+          (el) =>
+            hasClass(el, 'headtotal') ||
+            el.getAttribute('name') === 'headtotal' ||
+            /^headtotal\d+$/i.test(String(el.getAttribute('id') || ''))
+        ) || null;
+      const oldHeadTotal = parseSignedNumberOrNull(
+        inp ? readInputValue(inp) : amtTd ? amtTd.textContent : ''
+      );
+      if (amtTd && oldHeadTotal !== null) {
+        const nextHeadTotal = Math.round((oldHeadTotal + roundedDelta) * 100) / 100;
+        const hadAmtRicon =
+          typeof amtTd.querySelector === 'function' ? Boolean(amtTd.querySelector('.ricon')) : false;
+        const amtPrefix = hadAmtRicon
+          ? '<span class="ricon">₹</span>'
+          : (amtTd.textContent || '').includes('₹')
+          ? '₹'
+          : '';
+        let inpHtml = '';
+        if (inp) {
+          const inpId = String(inp.getAttribute('id') || '');
+          const inpName = String(inp.getAttribute('name') || 'headtotal');
+          const inpClass = String(inp.getAttribute('class') || '');
+          inpHtml =
+            `<input type="hidden"` +
+            (inpId ? ` id="${escapeHtml(inpId)}"` : '') +
+            ` name="${escapeHtml(inpName)}"` +
+            (inpClass ? ` class="${escapeHtml(inpClass)}"` : '') +
+            ` value="${nextHeadTotal.toFixed(2)}">`;
+        }
+        amtTd.innerHTML = `${amtPrefix}${escapeHtml(nextHeadTotal.toFixed(2))}${inpHtml}`;
+
+        const allRows =
+          typeof tbl2.querySelectorAll === 'function' ? Array.from(tbl2.querySelectorAll('tr')) : [];
+        const startIdx = allRows.indexOf(trHead);
+        if (startIdx >= 0) {
+          for (let rIdx = startIdx; rIdx < allRows.length; rIdx++) {
+            const r = allRows[rIdx];
+            if (!hasClass(r, 'pt-sp-top')) continue;
+            const rId = String(r.getAttribute('id') || '').trim();
+            const rTds =
+              typeof r.querySelectorAll === 'function' ? Array.from(r.querySelectorAll('td')) : [];
+            const rNoTd = rTds.length >= 5 ? rTds[1] : rTds[0];
+            const rNo = cleanSingleLine(rNoTd ? rNoTd.textContent : '');
+            if (r !== trHead && (/^C$/i.test(rNo) || /%/i.test(rNo) || (rId === 'tr-0' && !/^L$/i.test(rNo)))) {
+              break;
+            }
+            const cumTd = rTds.length >= 4 ? rTds[rTds.length - 1] : null;
+            if (cumTd && cumTd !== amtTd) {
+              const oldCum = parseSignedNumberOrNull(String(cumTd.textContent || '').replace(/₹/g, ''));
+              if (oldCum !== null) {
+                const nextCum = Math.round((oldCum + roundedDelta) * 100) / 100;
+                const hadCumRicon =
+                  typeof cumTd.querySelector === 'function' ? Boolean(cumTd.querySelector('.ricon')) : false;
+                const cumPrefix = hadCumRicon
+                  ? '<span class="ricon">₹</span>'
+                  : (cumTd.textContent || '').includes('₹')
+                  ? '₹'
+                  : '';
+                cumTd.innerHTML = `${cumPrefix}${escapeHtml(nextCum.toFixed(2))}`;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (patchOpts.bundle) {
+      if (uiState.inlineHelpersHidden) {
+        clearInlineReHelpers(rootDoc);
+      } else {
+        renderInlineReHelpers(rootDoc, patchOpts.bundle);
+      }
+    }
+
+    return { patched: true, delta: roundedDelta };
+  }
+
   function closeReBatchModal(force) {
     if (uiState.isRunning || uiState.activeSaveCount > 0) return;
     if (!force && typeof uiState.canCloseModalHook === 'function' && !uiState.canCloseModalHook()) {
@@ -4526,13 +4995,21 @@
   }
 
   function formatModalMbookCellHtml(model, specId) {
-    if (!model || !model.hasMbookSource) return '<span class="p3h-re-cell-muted">—</span>';
-    const base = `<div>${escapeHtml(formatQty(model.mbookAcceptedQty))}</div>`;
+    if (!model || (!model.hasMbookSource && model.mbookTotalQty === null && !model.hasPendingAe)) {
+      return '<span class="p3h-re-cell-muted">—</span>';
+    }
+    const base =
+      model.mbookTotalQty === null || !model.hasMbookSource
+        ? '<div><span class="p3h-re-cell-muted">—</span></div>'
+        : `<div>${escapeHtml(formatQty(model.mbookAcceptedQty))}</div>`;
     const sid = specId !== undefined && specId !== null ? String(specId) : '';
     const pendTitle = `Edit / delete LIVE e-MBook entries pending with AE (${model.mbookPendingCount} entry(s))`;
-    const pendText = `+${escapeHtml(formatQty(model.mbookPendingQty))} Pend (${escapeHtml(
-      formatQty(model.mbookTotalQty)
-    )})`;
+    const pendText =
+      model.mbookTotalQty === null
+        ? `AE Pending: ${escapeHtml(formatQty(model.mbookPendingQty))}`
+        : `+${escapeHtml(formatQty(model.mbookPendingQty))} Pend (${escapeHtml(
+            formatQty(model.mbookTotalQty)
+          )})`;
     const pend = model.hasPendingAe
       ? sid
         ? `<button type="button" class="p3h-re-mb-pending p3h-re-mb-pending-btn" data-specid="${escapeHtml(
@@ -4647,12 +5124,38 @@
     let hasSessionExpired = false;
     let dirtyLastHeadId = currentHeadId;
     let dirtyLastHeadSpecId = '';
+    let dirtyPortalHeadIdAtEdit = '';
     let lastFailedItems = [];
     let lastClickedIndex = null;
     let newHeadSeq = 1;
     let bgSyncTimer = null;
     let bgSyncPromise = null;
     let bgAbortRequested = false;
+    let bgSkipHeadingRestoreOnAbort = false;
+    let serverSessionHeadingDirty = false;
+    let activeHeadingSwitchPromise = null;
+    let headingSwitchSeq = 0;
+    let pendingPostSwitchAction = null;
+    let flushingPostSwitchAction = false;
+
+    async function awaitActiveHeadingSwitch() {
+      if (activeHeadingSwitchPromise) {
+        try {
+          await activeHeadingSwitchPromise;
+        } catch (_e) {}
+      }
+    }
+
+    async function ensureServerHeadingRestoredToLive(liveCtxObj) {
+      if (!serverSessionHeadingDirty || hasSessionExpired) return;
+      serverSessionHeadingDirty = false;
+      const postFormImpl = extractor && extractor.postForm;
+      if (typeof postFormImpl !== 'function') return;
+      const restoreTarget = resolveReWorkContext(document, liveCtxObj || ctx);
+      if (restoreTarget.reEstId && restoreTarget.headId) {
+        await restoreReSession(restoreTarget, postFormImpl, document);
+      }
+    }
 
     const cachedInfo = getActiveCachedHelperBundle(document, ctx);
     let currentBundle = cachedInfo.bundle;
@@ -4874,16 +5377,65 @@
     };
     uiState.closeModalHook = () => {
       bgAbortRequested = true;
+      bgSkipHeadingRestoreOnAbort = false;
       if (bgSyncTimer) {
         clearTimeout(bgSyncTimer);
         bgSyncTimer = null;
       }
+      const inflight = [activeHeadingSwitchPromise, bgSyncPromise].filter(Boolean);
       if (hasDirtyPortalChanges && !hasSessionExpired) {
-        if (extractor && typeof extractor.syncBridgeCall === 'function') {
-          extractor.syncBridgeCall('re:refreshAfterDelete', {
-            headId: dirtyLastHeadId || ctx.curHeadId || extracted.headId,
-            lastHeadSpecId: dirtyLastHeadSpecId,
+        const liveCloseCtxRes =
+          extractor && typeof extractor.syncBridgeCall === 'function'
+            ? extractor.syncBridgeCall('re:getContext', {})
+            : null;
+        const liveCloseHeadId = String(
+          (liveCloseCtxRes && liveCloseCtxRes.ok && liveCloseCtxRes.result && liveCloseCtxRes.result.curHeadId) ||
+            ''
+        );
+        const effectiveDirtyHeadId =
+          dirtyLastHeadId ||
+          dirtyPortalHeadIdAtEdit ||
+          liveCloseHeadId ||
+          currentHeadId ||
+          ctx.curHeadId ||
+          extracted.headId;
+        if (
+          !activeHeadingSwitchPromise &&
+          (!liveCloseHeadId || liveCloseHeadId === String(currentHeadId)) &&
+          (!dirtyPortalHeadIdAtEdit || dirtyPortalHeadIdAtEdit === String(currentHeadId))
+        ) {
+          applyOptimisticRePagePatch(document, {
+            headId: currentHeadId,
+            items,
+            bundle: currentBundle,
           });
+        }
+        const refreshPayload = {
+          headId: effectiveDirtyHeadId,
+          lastHeadSpecId: dirtyLastHeadSpecId,
+        };
+        if (inflight.length === 0) {
+          serverSessionHeadingDirty = false;
+          if (extractor && typeof extractor.syncBridgeCall === 'function') {
+            extractor.syncBridgeCall('re:refreshAfterDelete', refreshPayload);
+          }
+          syncReTriggerButton();
+        } else {
+          Promise.allSettled(inflight).then(async () => {
+            if (serverSessionHeadingDirty && !hasSessionExpired) {
+              await ensureServerHeadingRestoredToLive(ctx);
+            }
+            if (extractor && typeof extractor.syncBridgeCall === 'function') {
+              extractor.syncBridgeCall('re:refreshAfterDelete', refreshPayload);
+            }
+            syncReTriggerButton();
+          });
+        }
+      } else if (serverSessionHeadingDirty && !hasSessionExpired) {
+        if (inflight.length === 0) {
+          ensureServerHeadingRestoredToLive(ctx);
+        } else {
+          Promise.allSettled(inflight).then(() => ensureServerHeadingRestoredToLive(ctx));
         }
       }
     };
@@ -4920,6 +5472,12 @@
     const summaryEstEl = overlay.querySelector('#p3h-re-summary-est');
     let pageTotals = extractRePageTotalsFromDoc(document, ctx.curHeadId || extracted.headId);
     let modalDprEstId = resolveReWorkContext(document, ctx).dprEstId;
+    {
+      const initWorkCtx = resolveReWorkContext(document, ctx);
+      if (initWorkCtx.reEstId && currentHeadId) {
+        upsertCachedHeadingSpecSnapshot(initWorkCtx.reEstId, currentHeadId, extracted, pageTotals, helperCache);
+      }
+    }
     const stopBtn = overlay.querySelector('#p3h-re-stop-btn');
     const retryBtn = overlay.querySelector('#p3h-re-retry-btn');
     const cancelBtn = overlay.querySelector('#p3h-re-cancel-btn');
@@ -5051,6 +5609,17 @@
             ctrl.disabled = splitLocked;
           }
         });
+      }
+
+      if (!uiState.isRunning && savingRowIds.size === 0 && pendingPostSwitchAction && !flushingPostSwitchAction) {
+        const action = pendingPostSwitchAction;
+        pendingPostSwitchAction = null;
+        flushingPostSwitchAction = true;
+        Promise.resolve()
+          .then(() => action())
+          .finally(() => {
+            flushingPostSwitchAction = false;
+          });
       }
     }
 
@@ -5299,6 +5868,12 @@
           clearInlineReHelpers(document);
         } else {
           renderInlineReHelpers(document, currentBundle);
+        }
+      }
+      {
+        const editWorkCtx = resolveReWorkContext(document, ctx);
+        if (editWorkCtx.reEstId && currentHeadId) {
+          upsertCachedHeadingSpecSnapshot(editWorkCtx.reEstId, currentHeadId, extracted, pageTotals, helperCache);
         }
       }
       syncSelectionUi();
@@ -5560,17 +6135,21 @@
       return true;
     }
 
-    async function pauseAndAwaitBackgroundSync() {
+    async function pauseAndAwaitBackgroundSync(opts) {
       bgAbortRequested = true;
+      const skipRestore = Boolean(opts && opts.skipHeadingRestore);
+      bgSkipHeadingRestoreOnAbort = skipRestore;
       if (bgSyncTimer) {
         clearTimeout(bgSyncTimer);
         bgSyncTimer = null;
       }
       if (bgSyncPromise) {
+        if (skipRestore) serverSessionHeadingDirty = true;
         try {
           await bgSyncPromise;
         } catch (_e) {}
       }
+      bgSkipHeadingRestoreOnAbort = false;
     }
 
     function scheduleBackgroundHeadingPreSync(delayMs) {
@@ -5581,11 +6160,14 @@
       }
       const workCtx = resolveReWorkContext(document, ctx);
       if (!workCtx.reEstId) return;
-      const nextHead = headingsList.find(
-        (h) =>
-          String(h.headId) !== String(currentHeadId) &&
-          !helperCache.byHeadingKey.has(makeHelperCacheKey(workCtx.reEstId, h.headId))
-      );
+      const nextHead = headingsList.find((h) => {
+        if (String(h.headId) === String(currentHeadId)) return false;
+        const key = makeHelperCacheKey(workCtx.reEstId, h.headId);
+        return (
+          !helperCache.byHeadingKey.has(key) ||
+          !getCachedHeadingSpecSnapshot(workCtx.reEstId, h.headId, helperCache)
+        );
+      });
       if (!nextHead) {
         refreshHeadingSelectLabels('');
         return;
@@ -5594,8 +6176,8 @@
       bgSyncTimer = setTimeout(() => {
         bgSyncTimer = null;
         if (!uiState.modalActive || bgAbortRequested || hasSessionExpired) return;
-        if (!canRunBackgroundPreSync()) {
-          scheduleBackgroundHeadingPreSync(1500);
+        if (activeHeadingSwitchPromise || !canRunBackgroundPreSync()) {
+          scheduleBackgroundHeadingPreSync(1200);
           return;
         }
         const liveRestoreCtx = resolveReWorkContext(document, ctx);
@@ -5611,10 +6193,13 @@
                 headId: nextHead.headId,
                 headOrderNo: nextHead.orderNo,
                 headingName: nextHead.name,
+                isExtraHead: isExtraHeadingContext(nextHead),
               },
               restoreCtx: liveRestoreCtx,
               forceRefresh: false,
+              prefetchSpecHtml: true,
               shouldAbort: () => bgAbortRequested || !canRunBackgroundPreSync(),
+              shouldSkipHeadingRestore: () => bgSkipHeadingRestoreOnAbort,
             });
             if (res && res.sessionExpired) hasSessionExpired = true;
           } finally {
@@ -5633,6 +6218,7 @@
     async function loadModalHelperData(forceRefresh, opts) {
       const cfg = opts || {};
       if (!cfg.alreadyRunning && (uiState.isRunning || savingRowIds.size > 0)) return;
+      await awaitActiveHeadingSwitch();
       await pauseAndAwaitBackgroundSync();
       const t0 = Date.now();
       setRunningUi(true, 'Loading DPR & e-MBook...', {
@@ -5682,6 +6268,66 @@
       }
     }
 
+    function applyHeadingModelToModal(nextExtracted, nextTotals, nextBundle, nextHeadId, modelOpts) {
+      const mOpts = modelOpts || {};
+      const preserveDirty = Boolean(mOpts.preserveDirtyPortalState);
+      const preserveSelection = Boolean(mOpts.preserveSelection);
+      extracted = nextExtracted;
+      currentHeadId = String(nextHeadId || '');
+      items = extracted.items;
+      itemBySpecId = new Map(items.map((it) => [it.headspecid, it]));
+      activeItems = items.filter((i) => i.amount > 0 || i.qty > 0);
+      zeroItemsCount = items.length - activeItems.length;
+      const zeroLabel = overlay.querySelector('#p3h-re-zero-label');
+      if (zeroLabel) {
+        const cbInput = zeroLabel.querySelector('#p3h-re-zero-cb');
+        zeroLabel.textContent = '';
+        if (cbInput) zeroLabel.appendChild(cbInput);
+        zeroLabel.appendChild(document.createTextNode(` Show ₹0 items (${zeroItemsCount})`));
+        zeroLabel.style.display = zeroItemsCount > 0 ? '' : 'none';
+      }
+
+      if (preserveSelection) {
+        for (const sid of Array.from(selectedSet)) {
+          if (!itemBySpecId.has(sid)) selectedSet.delete(sid);
+        }
+      } else {
+        selectedSet.clear();
+      }
+      cachedIdsBySpecId.clear();
+      committedTbeBySpecId.clear();
+      tbeDetailsBySpecId.clear();
+      loadingSplitSpecIds.clear();
+      splitErrorsBySpecId.clear();
+      dirtyHeadsBySpecId.clear();
+      rowStatuses.clear();
+      lastFailedItems = [];
+      lastClickedIndex = null;
+      activeSplitSpecId = null;
+      if (!preserveDirty) {
+        hasDirtyPortalChanges = false;
+        dirtyLastHeadId = currentHeadId;
+        dirtyLastHeadSpecId = '';
+        dirtyPortalHeadIdAtEdit = '';
+      }
+      pageTotals = nextTotals || extractRePageTotalsFromDoc(document, currentHeadId);
+      modalDprEstId = resolveReWorkContext(document, ctx).dprEstId;
+
+      currentBundle = nextBundle || null;
+      helperModelBySpecId = currentBundle ? buildReHelperRowModel(items, currentBundle).bySpecId : new Map();
+
+      items.forEach((it) => {
+        const m = helperModelBySpecId.get(it.headspecid) || null;
+        if (m && m.reTbeQty !== null) {
+          committedTbeBySpecId.set(it.headspecid, roundQty3(m.reTbeQty));
+        }
+      });
+
+      tbody.innerHTML = buildModalTbodyRowsHtml(items);
+      rowNodes = Array.from(tbody.querySelectorAll('tr.p3h-re-row'));
+      modalHelperBtn.textContent = currentBundle ? 'Refresh DPR & MBook' : 'Load DPR & MBook';
+    }
+
     async function switchModalHeading(targetHeadId) {
       const targetId = String(targetHeadId || '').trim();
       if (uiState.isRunning || savingRowIds.size > 0 || !targetId || targetId === String(currentHeadId)) {
@@ -5698,109 +6344,368 @@
         closeSplitCard({ revertDrafts: true });
       }
 
-      await pauseAndAwaitBackgroundSync();
-      const targetMeta = headingsList.find((h) => String(h.headId) === targetId);
-      const targetLabel = targetMeta ? targetMeta.label : `Heading ${targetId}`;
-      setRunningUi(true, `Switching to ${targetLabel}...`, {
-        indeterminate: true,
-        hideStop: true,
-        step: 'Loading heading items from PRICE 3.0...',
-      });
-
-      const swRes = await asyncBridgeCall('re:switchHeading', { headId: targetId }, 10000);
-      const bridgeResult = swRes && swRes.result ? swRes.result : null;
-      if (!swRes || !swRes.ok || !bridgeResult || bridgeResult.ok === false) {
-        setRunningUi(false);
+      const preCtxRes =
+        extractor && typeof extractor.syncBridgeCall === 'function'
+          ? extractor.syncBridgeCall('re:getContext', {})
+          : null;
+      const preCtx = (preCtxRes && preCtxRes.ok && preCtxRes.result) || {};
+      if (preCtx.hasMeasurementFormOpen) {
         if (headingSelect) headingSelect.value = currentHeadId;
         pbar.style.width = '100%';
         pbar.style.background = '#d97706';
         statusBadge.style.display = 'inline-block';
         statusBadge.className = 'p3h-re-status-badge p3h-re-status-warn';
-        statusBadge.textContent =
-          (bridgeResult && bridgeResult.error) || (swRes && swRes.error) || 'Could not switch heading';
+        statusBadge.textContent = 'Close the open measurement form before switching headings.';
         return;
       }
 
-      const freshCtxRes =
-        extractor && typeof extractor.syncBridgeCall === 'function'
-          ? extractor.syncBridgeCall('re:getContext', {})
-          : { bridged: false, ok: false };
-      ctx = (freshCtxRes && freshCtxRes.ok && freshCtxRes.result) || {};
-      extracted = extractReSpecItems(document);
-      headingsList = extractReHeadingsList(document);
-      currentHeadId = String(ctx.curHeadId || extracted.headId || targetId);
+      pendingPostSwitchAction = null;
+      const mySwitchSeq = ++headingSwitchSeq;
+      const targetMeta = headingsList.find((h) => String(h.headId) === targetId);
+      const targetLabel = targetMeta ? targetMeta.label : `Heading ${targetId}`;
+      const workCtx = resolveReWorkContext(document, ctx);
+      const cachedSpec = workCtx.reEstId
+        ? getCachedHeadingSpecSnapshot(workCtx.reEstId, targetId, helperCache)
+        : null;
+      const cachedBundle = workCtx.reEstId
+        ? helperCache.byHeadingKey.get(makeHelperCacheKey(workCtx.reEstId, targetId)) || null
+        : null;
 
-      items = extracted.items;
-      itemBySpecId = new Map(items.map((it) => [it.headspecid, it]));
-      activeItems = items.filter((i) => i.amount > 0 || i.qty > 0);
-      zeroItemsCount = items.length - activeItems.length;
-      const zeroLabel = overlay.querySelector('#p3h-re-zero-label');
-      if (zeroLabel) {
-        const cbInput = zeroLabel.querySelector('#p3h-re-zero-cb');
-        zeroLabel.textContent = '';
-        if (cbInput) zeroLabel.appendChild(cbInput);
-        zeroLabel.appendChild(document.createTextNode(` Show ₹0 items (${zeroItemsCount})`));
-        zeroLabel.style.display = zeroItemsCount > 0 ? '' : 'none';
-      }
-
-      selectedSet.clear();
-      cachedIdsBySpecId.clear();
-      committedTbeBySpecId.clear();
-      tbeDetailsBySpecId.clear();
-      loadingSplitSpecIds.clear();
-      splitErrorsBySpecId.clear();
-      dirtyHeadsBySpecId.clear();
-      rowStatuses.clear();
-      lastFailedItems = [];
-      lastClickedIndex = null;
-      activeSplitSpecId = null;
-      hasDirtyPortalChanges = false;
-      dirtyLastHeadId = currentHeadId;
-      dirtyLastHeadSpecId = '';
-      pageTotals = extractRePageTotalsFromDoc(document, currentHeadId);
-      modalDprEstId = resolveReWorkContext(document, ctx).dprEstId;
-
-      const nextCached = getActiveCachedHelperBundle(document, ctx);
-      currentBundle = nextCached.bundle;
-      helperModelBySpecId = currentBundle ? buildReHelperRowModel(items, currentBundle).bySpecId : new Map();
-
-      items.forEach((it) => {
-        const m = helperModelBySpecId.get(it.headspecid) || null;
-        if (m && m.reTbeQty !== null) {
-          committedTbeBySpecId.set(it.headspecid, roundQty3(m.reTbeQty));
+      if (cachedSpec && (cachedSpec.items.length > 0 || cachedSpec.isExtraHead)) {
+        const optimExtracted = {
+          headingName: cachedSpec.headingName || (targetMeta ? targetMeta.name : ''),
+          headId: targetId,
+          isExtraHead: Boolean(cachedSpec.isExtraHead),
+          items: cachedSpec.items.map((it) => ({ ...it })),
+        };
+        applyHeadingModelToModal(optimExtracted, cachedSpec.pageTotals, cachedBundle, targetId, {
+          preserveDirtyPortalState: true,
+        });
+        if (currentBundle) {
+          applyHelperBundleToModal(currentBundle, false);
         }
-      });
-
-      tbody.innerHTML = buildModalTbodyRowsHtml(items);
-      rowNodes = Array.from(tbody.querySelectorAll('tr.p3h-re-row'));
-      modalHelperBtn.textContent = currentBundle ? 'Refresh DPR & MBook' : 'Load DPR & MBook';
-
-      if (currentBundle) {
-        applyHelperBundleToModal(currentBundle, false);
-        if (uiState.inlineHelpersHidden) {
-          clearInlineReHelpers(document);
-        } else {
-          renderInlineReHelpers(document, currentBundle);
-        }
-        syncReTriggerButton();
         applyVisibilityFilter();
-        setRunningUi(false);
+        refreshHeadingSelectLabels('');
         pbar.style.width = '100%';
-        pbar.style.background = '#16a34a';
+        pbar.style.background = '#2563eb';
         statusBadge.style.display = 'inline-block';
-        statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
-        statusBadge.textContent = `Switched to ${targetLabel} (cached)`;
-        refreshHeadingSelectLabels('');
-        scheduleBackgroundHeadingPreSync(900);
-      } else {
-        applyVisibilityFilter();
-        refreshHeadingSelectLabels('');
-        if (!ctx.hasMeasurementFormOpen && items.length > 0) {
-          await loadModalHelperData(false, { alreadyRunning: true });
-        } else {
-          setRunningUi(false);
-        }
+        statusBadge.className = 'p3h-re-status-badge';
+        statusBadge.textContent = `Switched to ${targetLabel} · syncing portal...`;
+
+        const prevSwitch = activeHeadingSwitchPromise;
+        const jobRef = { p: null };
+        jobRef.p = (async () => {
+          try {
+            if (prevSwitch) {
+              try {
+                await prevSwitch;
+              } catch (_e) {}
+            }
+            if (mySwitchSeq !== headingSwitchSeq || !uiState.modalActive) {
+              if (!uiState.modalActive && serverSessionHeadingDirty) {
+                await ensureServerHeadingRestoredToLive(ctx);
+              }
+              return;
+            }
+            await pauseAndAwaitBackgroundSync({ skipHeadingRestore: true });
+            if (mySwitchSeq !== headingSwitchSeq || !uiState.modalActive) {
+              if (!uiState.modalActive && serverSessionHeadingDirty) {
+                await ensureServerHeadingRestoredToLive(ctx);
+              }
+              return;
+            }
+
+            const swRes = await asyncBridgeCall('re:switchHeading', { headId: targetId }, 10000);
+            if (mySwitchSeq !== headingSwitchSeq || !uiState.modalActive) {
+              if (!uiState.modalActive && serverSessionHeadingDirty) {
+                await ensureServerHeadingRestoredToLive(ctx);
+              }
+              return;
+            }
+
+            const bridgeResult = swRes && swRes.result ? swRes.result : null;
+            if (!swRes || !swRes.ok || !bridgeResult || bridgeResult.ok === false) {
+              const errCtxRes =
+                extractor && typeof extractor.syncBridgeCall === 'function'
+                  ? extractor.syncBridgeCall('re:getContext', {})
+                  : { bridged: false, ok: false };
+              ctx = (errCtxRes && errCtxRes.ok && errCtxRes.result) || {};
+              await ensureServerHeadingRestoredToLive(ctx);
+              const liveExtracted = extractReSpecItems(document);
+              const revertId = String(ctx.curHeadId || liveExtracted.headId || currentHeadId);
+              const revertBundle = getActiveCachedHelperBundle(document, ctx).bundle;
+              applyHeadingModelToModal(
+                liveExtracted,
+                extractRePageTotalsFromDoc(document, revertId),
+                revertBundle,
+                revertId,
+                { preserveDirtyPortalState: true }
+              );
+              if (currentBundle) applyHelperBundleToModal(currentBundle, false);
+              applyVisibilityFilter();
+              refreshHeadingSelectLabels('');
+              if (headingSelect) headingSelect.value = currentHeadId;
+              pbar.style.width = '100%';
+              pbar.style.background = '#d97706';
+              statusBadge.style.display = 'inline-block';
+              statusBadge.className = 'p3h-re-status-badge p3h-re-status-warn';
+              statusBadge.textContent =
+                (bridgeResult && bridgeResult.error) || (swRes && swRes.error) || 'Could not switch heading';
+              return;
+            }
+
+            const freshCtxRes =
+              extractor && typeof extractor.syncBridgeCall === 'function'
+                ? extractor.syncBridgeCall('re:getContext', {})
+                : { bridged: false, ok: false };
+            ctx = (freshCtxRes && freshCtxRes.ok && freshCtxRes.result) || {};
+            const liveExtracted = extractReSpecItems(document);
+            headingsList = extractReHeadingsList(document);
+            const liveHeadId = String(ctx.curHeadId || liveExtracted.headId || targetId);
+            const liveTotals = extractRePageTotalsFromDoc(document, liveHeadId);
+            const nextCached = getActiveCachedHelperBundle(document, ctx);
+
+            if (liveHeadId === targetId) {
+              serverSessionHeadingDirty = false;
+              if (hasDirtyPortalChanges && dirtyPortalHeadIdAtEdit && dirtyPortalHeadIdAtEdit !== String(liveHeadId)) {
+                hasDirtyPortalChanges = false;
+                dirtyLastHeadId = liveHeadId;
+                dirtyLastHeadSpecId = '';
+                dirtyPortalHeadIdAtEdit = '';
+              }
+            } else if (serverSessionHeadingDirty) {
+              await ensureServerHeadingRestoredToLive(ctx);
+            }
+
+            const diverged =
+              liveHeadId !== String(currentHeadId) ||
+              Boolean(liveExtracted.isExtraHead) !== Boolean(extracted.isExtraHead) ||
+              liveExtracted.items.length !== items.length ||
+              liveExtracted.items.some((lit, idx) => {
+                const curIt = items[idx];
+                return (
+                  !curIt ||
+                  curIt.headspecid !== lit.headspecid ||
+                  Math.abs((curIt.qty || 0) - (lit.qty || 0)) > QTY_EPS ||
+                  Math.abs((curIt.amount || 0) - (lit.amount || 0)) > 0.005 ||
+                  Math.abs((curIt.rate || 0) - (lit.rate || 0)) > 0.005 ||
+                  Boolean(curIt.isBgFix) !== Boolean(lit.isBgFix) ||
+                  String(curIt.qtyText || '') !== String(lit.qtyText || '')
+                );
+              });
+
+            const liveWorkCtx = resolveReWorkContext(document, ctx);
+            const ctxHeadMismatch = ctx.curHeadId && String(ctx.curHeadId) !== String(targetId);
+            const domHeadMismatch = liveExtracted.headId && String(liveExtracted.headId) !== String(targetId);
+            if (
+              liveWorkCtx.reEstId &&
+              liveHeadId === targetId &&
+              !ctxHeadMismatch &&
+              !domHeadMismatch
+            ) {
+              upsertCachedHeadingSpecSnapshot(liveWorkCtx.reEstId, liveHeadId, liveExtracted, liveTotals, helperCache);
+            }
+
+            const runPostSwitchReconcileAndHelperLoad = async () => {
+              if (!uiState.modalActive || mySwitchSeq !== headingSwitchSeq) return;
+              if (diverged) {
+                const prevScrollTop = tbody && tbody.parentElement ? tbody.parentElement.scrollTop : 0;
+                const sameHead = liveHeadId === String(currentHeadId);
+                applyHeadingModelToModal(liveExtracted, liveTotals, nextCached.bundle, liveHeadId, {
+                  preserveDirtyPortalState: true,
+                  preserveSelection: sameHead,
+                });
+                if (currentBundle) applyHelperBundleToModal(currentBundle, false);
+                applyVisibilityFilter();
+                if (tbody && tbody.parentElement && prevScrollTop > 0) {
+                  tbody.parentElement.scrollTop = prevScrollTop;
+                }
+              } else {
+                pageTotals = liveTotals;
+                modalDprEstId = liveWorkCtx.dprEstId;
+                currentBundle = nextCached.bundle || currentBundle;
+                syncSelectionUi();
+              }
+
+              if (currentBundle) {
+                if (uiState.inlineHelpersHidden) {
+                  clearInlineReHelpers(document);
+                } else {
+                  renderInlineReHelpers(document, currentBundle);
+                }
+                syncReTriggerButton();
+                pbar.style.width = '100%';
+                pbar.style.background = '#16a34a';
+                statusBadge.style.display = 'inline-block';
+                statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
+                statusBadge.textContent = `Switched to ${targetLabel} (cached)`;
+                refreshHeadingSelectLabels('');
+                scheduleBackgroundHeadingPreSync(900);
+              } else {
+                refreshHeadingSelectLabels('');
+                if (activeHeadingSwitchPromise === jobRef.p) {
+                  activeHeadingSwitchPromise = null;
+                }
+                if (!ctx.hasMeasurementFormOpen && items.length > 0 && savingRowIds.size === 0) {
+                  await loadModalHelperData(false);
+                }
+              }
+            };
+
+            if (savingRowIds.size === 0) {
+              await runPostSwitchReconcileAndHelperLoad();
+            } else {
+              pageTotals = liveTotals;
+              modalDprEstId = liveWorkCtx.dprEstId;
+              pendingPostSwitchAction = runPostSwitchReconcileAndHelperLoad;
+            }
+          } finally {
+            if (activeHeadingSwitchPromise === jobRef.p) {
+              activeHeadingSwitchPromise = null;
+            }
+          }
+        })();
+        activeHeadingSwitchPromise = jobRef.p;
+        return;
       }
+
+      const prevSwitch = activeHeadingSwitchPromise;
+      const jobRef = { p: null };
+      jobRef.p = (async () => {
+        try {
+          if (prevSwitch) {
+            try {
+              await prevSwitch;
+            } catch (_e) {}
+            if (mySwitchSeq !== headingSwitchSeq || !uiState.modalActive) {
+              if (!uiState.modalActive && serverSessionHeadingDirty) {
+                await ensureServerHeadingRestoredToLive(ctx);
+              }
+              return;
+            }
+          }
+          await pauseAndAwaitBackgroundSync({ skipHeadingRestore: true });
+          if (mySwitchSeq !== headingSwitchSeq || !uiState.modalActive) {
+            if (!uiState.modalActive && serverSessionHeadingDirty) {
+              await ensureServerHeadingRestoredToLive(ctx);
+            }
+            return;
+          }
+          setRunningUi(true, `Switching to ${targetLabel}...`, {
+            indeterminate: true,
+            hideStop: true,
+            step: 'Loading heading items from PRICE 3.0...',
+          });
+
+          const swRes = await asyncBridgeCall('re:switchHeading', { headId: targetId }, 10000);
+          if (mySwitchSeq !== headingSwitchSeq || !uiState.modalActive) {
+            setRunningUi(false);
+            if (!uiState.modalActive && serverSessionHeadingDirty) {
+              await ensureServerHeadingRestoredToLive(ctx);
+            }
+            return;
+          }
+          const bridgeResult = swRes && swRes.result ? swRes.result : null;
+          if (!swRes || !swRes.ok || !bridgeResult || bridgeResult.ok === false) {
+            setRunningUi(false);
+            const errCtxRes =
+              extractor && typeof extractor.syncBridgeCall === 'function'
+                ? extractor.syncBridgeCall('re:getContext', {})
+                : { bridged: false, ok: false };
+            ctx = (errCtxRes && errCtxRes.ok && errCtxRes.result) || {};
+            await ensureServerHeadingRestoredToLive(ctx);
+            const liveExtracted = extractReSpecItems(document);
+            const revertId = String(ctx.curHeadId || liveExtracted.headId || currentHeadId);
+            if (revertId !== String(currentHeadId)) {
+              const revertBundle = getActiveCachedHelperBundle(document, ctx).bundle;
+              applyHeadingModelToModal(
+                liveExtracted,
+                extractRePageTotalsFromDoc(document, revertId),
+                revertBundle,
+                revertId,
+                { preserveDirtyPortalState: true }
+              );
+              if (currentBundle) applyHelperBundleToModal(currentBundle, false);
+              applyVisibilityFilter();
+              refreshHeadingSelectLabels('');
+            }
+            if (headingSelect) headingSelect.value = currentHeadId;
+            pbar.style.width = '100%';
+            pbar.style.background = '#d97706';
+            statusBadge.style.display = 'inline-block';
+            statusBadge.className = 'p3h-re-status-badge p3h-re-status-warn';
+            statusBadge.textContent =
+              (bridgeResult && bridgeResult.error) || (swRes && swRes.error) || 'Could not switch heading';
+            return;
+          }
+
+          const freshCtxRes =
+            extractor && typeof extractor.syncBridgeCall === 'function'
+              ? extractor.syncBridgeCall('re:getContext', {})
+              : { bridged: false, ok: false };
+          ctx = (freshCtxRes && freshCtxRes.ok && freshCtxRes.result) || {};
+          const liveExtracted = extractReSpecItems(document);
+          headingsList = extractReHeadingsList(document);
+          const liveHeadId = String(ctx.curHeadId || liveExtracted.headId || targetId);
+          const liveTotals = extractRePageTotalsFromDoc(document, liveHeadId);
+          const liveWorkCtx = resolveReWorkContext(document, ctx);
+          const ctxHeadMismatch = ctx.curHeadId && String(ctx.curHeadId) !== String(targetId);
+          const domHeadMismatch = liveExtracted.headId && String(liveExtracted.headId) !== String(targetId);
+          if (liveHeadId === targetId) {
+            serverSessionHeadingDirty = false;
+          } else if (serverSessionHeadingDirty) {
+            await ensureServerHeadingRestoredToLive(ctx);
+          }
+          if (
+            liveWorkCtx.reEstId &&
+            liveHeadId === targetId &&
+            !ctxHeadMismatch &&
+            !domHeadMismatch
+          ) {
+            upsertCachedHeadingSpecSnapshot(liveWorkCtx.reEstId, liveHeadId, liveExtracted, liveTotals, helperCache);
+          }
+          const nextCached = getActiveCachedHelperBundle(document, ctx);
+          applyHeadingModelToModal(liveExtracted, liveTotals, nextCached.bundle, liveHeadId, {
+            preserveDirtyPortalState: liveHeadId !== targetId,
+          });
+
+          if (currentBundle) {
+            applyHelperBundleToModal(currentBundle, false);
+            if (uiState.inlineHelpersHidden) {
+              clearInlineReHelpers(document);
+            } else {
+              renderInlineReHelpers(document, currentBundle);
+            }
+            syncReTriggerButton();
+            applyVisibilityFilter();
+            setRunningUi(false);
+            pbar.style.width = '100%';
+            pbar.style.background = '#16a34a';
+            statusBadge.style.display = 'inline-block';
+            statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
+            statusBadge.textContent = `Switched to ${targetLabel} (cached)`;
+            refreshHeadingSelectLabels('');
+            scheduleBackgroundHeadingPreSync(900);
+          } else {
+            applyVisibilityFilter();
+            refreshHeadingSelectLabels('');
+            if (activeHeadingSwitchPromise === jobRef.p) {
+              activeHeadingSwitchPromise = null;
+            }
+            if (!ctx.hasMeasurementFormOpen && items.length > 0) {
+              await loadModalHelperData(false, { alreadyRunning: true });
+            } else {
+              setRunningUi(false);
+            }
+          }
+        } finally {
+          if (activeHeadingSwitchPromise === jobRef.p) {
+            activeHeadingSwitchPromise = null;
+          }
+        }
+      })();
+      activeHeadingSwitchPromise = jobRef.p;
+      await jobRef.p;
     }
 
     function refreshModalAndPageAfterMbookChange(sid) {
@@ -5829,6 +6734,12 @@
 
     function openMbookPendingModal(sid) {
       if (!sid || uiState.isRunning || savingRowIds.has(sid)) return;
+      if (activeHeadingSwitchPromise) {
+        awaitActiveHeadingSwitch().then(() => {
+          if (uiState.modalActive && itemBySpecId.has(sid)) openMbookPendingModal(sid);
+        });
+        return;
+      }
       const item = itemBySpecId.get(sid);
       const model = helperModelBySpecId.get(sid) || null;
       if (!item || !model || !model.hasPendingAe) return;
@@ -6990,6 +7901,7 @@
         tbeDetailsBySpecId.delete(sid);
         dirtyHeadsBySpecId.delete(sid);
       }
+      const intendedHeadId = String(currentHeadId || '');
       splitErrorsBySpecId.delete(sid);
       loadingSplitSpecIds.add(sid);
       savingRowIds.add(sid);
@@ -6998,8 +7910,13 @@
 
       rowMutationChain = rowMutationChain
         .then(async () => {
+          await awaitActiveHeadingSwitch();
           await pauseAndAwaitBackgroundSync();
+          if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId || !itemBySpecId.has(sid)) {
+            return;
+          }
           const res = await fetchItemTbeDetails(sid);
+          if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId) return;
           if (res.ok) {
             const detailsObj = {
               kind: res.kind,
@@ -7028,9 +7945,8 @@
           savingRowIds.delete(sid);
           if (activeSplitSpecId === sid) {
             renderSplitUpPanel(sid);
-          } else {
-            syncActionLockUi();
           }
+          syncActionLockUi();
         });
 
       return rowMutationChain;
@@ -7093,6 +8009,7 @@
         }
       }
 
+      const intendedHeadId = String(currentHeadId || '');
       savingRowIds.add(sid);
       setRowStatus(sid, 'active', `<span class="p3h-re-pill-info">Saving split-up...</span>`, '');
       statusBadge.style.display = 'inline-block';
@@ -7104,7 +8021,13 @@
       let allOk = true;
       rowMutationChain = rowMutationChain
         .then(async () => {
+          await awaitActiveHeadingSwitch();
           await pauseAndAwaitBackgroundSync();
+          const liveItem = itemBySpecId.get(sid);
+          if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId || !liveItem) {
+            allOk = false;
+            return;
+          }
           for (let i = 0; i < dirtyDrafts.length; i++) {
             const draft = dirtyDrafts[i];
             const details = tbeDetailsBySpecId.get(sid) || null;
@@ -7163,12 +8086,13 @@
             tbeDetailsBySpecId.set(sid, nextDetails);
             cachedIdsBySpecId.set(sid, nextDetails.measurementIds);
             syncDraftMapFromDetails(sid, nextDetails, draft.key);
-            updateLocalModelAfterTbeChange(item, finalQty);
+            updateLocalModelAfterTbeChange(liveItem, finalQty);
             setRowTbeInputValue(sid, finalQty, false);
             syncRowSplitLockUi(sid);
             hasDirtyPortalChanges = true;
             if (res.headid) dirtyLastHeadId = res.headid;
             dirtyLastHeadSpecId = sid;
+            dirtyPortalHeadIdAtEdit = String(dirtyLastHeadId || currentHeadId || '');
           }
 
           if (allOk) {
@@ -7183,7 +8107,7 @@
             pbar.style.width = '100%';
             pbar.style.background = '#16a34a';
             statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
-            statusBadge.textContent = `Saved split-up #${item.slNo || item.index + 1}: TBE = ${formatEditableQty(
+            statusBadge.textContent = `Saved split-up #${liveItem.slNo || liveItem.index + 1}: TBE = ${formatEditableQty(
               finalQty
             )}`;
           }
@@ -7230,6 +8154,7 @@
         return Promise.resolve();
       }
 
+      const intendedHeadId = String(currentHeadId || '');
       savingRowIds.add(sid);
       setRowStatus(sid, 'active', `<span class="p3h-re-pill-info">Deleting...</span>`, '');
       statusBadge.style.display = 'inline-block';
@@ -7239,7 +8164,12 @@
 
       rowMutationChain = rowMutationChain
         .then(async () => {
+          await awaitActiveHeadingSwitch();
           await pauseAndAwaitBackgroundSync();
+          const liveItem = itemBySpecId.get(sid);
+          if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId || !liveItem) {
+            return;
+          }
           const res = await deleteItemTbeHead(sid, draft.id, {
             headId: ctx.curHeadId || extracted.headId || '',
           });
@@ -7256,7 +8186,7 @@
             tbeDetailsBySpecId.set(sid, nextDetails);
             cachedIdsBySpecId.set(sid, nextDetails.measurementIds);
             syncDraftMapFromDetails(sid, nextDetails, headKey);
-            updateLocalModelAfterTbeChange(item, finalQty);
+            updateLocalModelAfterTbeChange(liveItem, finalQty);
             setRowTbeInputValue(sid, finalQty, false);
             syncRowSplitLockUi(sid);
             if (finalQty <= QTY_EPS) selectedSet.delete(sid);
@@ -7264,6 +8194,7 @@
             hasDirtyPortalChanges = true;
             if (res.headid) dirtyLastHeadId = res.headid;
             dirtyLastHeadSpecId = sid;
+            dirtyPortalHeadIdAtEdit = String(dirtyLastHeadId || currentHeadId || '');
             setRowStatus(
               sid,
               finalQty <= QTY_EPS ? 'deleted' : 'checked',
@@ -7312,6 +8243,7 @@
     function runRowTbeMutation(item, targetQty) {
       if (!item || !item.headspecid) return Promise.resolve();
       const sid = item.headspecid;
+      const intendedHeadId = String(currentHeadId || '');
       const normalizedTarget = roundQty3(targetQty);
       savingRowIds.add(sid);
       setRowStatus(
@@ -7330,8 +8262,13 @@
 
       rowMutationChain = rowMutationChain
         .then(async () => {
+          await awaitActiveHeadingSwitch();
           await pauseAndAwaitBackgroundSync();
-          const res = await upsertItemTbeQty(item, normalizedTarget, {
+          const liveItem = itemBySpecId.get(sid);
+          if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId || !liveItem) {
+            return;
+          }
+          const res = await upsertItemTbeQty(liveItem, normalizedTarget, {
             headId: ctx.curHeadId || extracted.headId || '',
             preserveDetailedSplitUps: normalizedTarget > QTY_EPS,
           });
@@ -7361,7 +8298,7 @@
                 syncDraftMapFromDetails(sid, nextDetails);
               }
             }
-            updateLocalModelAfterTbeChange(item, finalQty);
+            updateLocalModelAfterTbeChange(liveItem, finalQty);
             setRowTbeInputValue(sid, finalQty, false);
             syncRowSplitLockUi(sid);
             if (activeSplitSpecId === sid) renderSplitUpPanel(sid);
@@ -7374,6 +8311,7 @@
               hasDirtyPortalChanges = true;
               if (res.headid) dirtyLastHeadId = res.headid;
               dirtyLastHeadSpecId = sid;
+              dirtyPortalHeadIdAtEdit = String(dirtyLastHeadId || currentHeadId || '');
               setRowStatus(
                 sid,
                 'deleted',
@@ -7383,7 +8321,7 @@
               pbar.style.width = '100%';
               pbar.style.background = '#16a34a';
               statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
-              statusBadge.textContent = `Deleted TBE for #${item.slNo || item.index + 1}`;
+              statusBadge.textContent = `Deleted TBE for #${liveItem.slNo || liveItem.index + 1}`;
             } else if (res.status === 'unchanged') {
               setRowStatus(
                 sid,
@@ -7394,13 +8332,14 @@
                 res.note || 'Unchanged'
               );
               statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
-              statusBadge.textContent = `#${item.slNo || item.index + 1} TBE unchanged (${formatEditableQty(
+              statusBadge.textContent = `#${liveItem.slNo || liveItem.index + 1} TBE unchanged (${formatEditableQty(
                 finalQty
               )})`;
             } else {
               hasDirtyPortalChanges = true;
               if (res.headid) dirtyLastHeadId = res.headid;
               dirtyLastHeadSpecId = sid;
+              dirtyPortalHeadIdAtEdit = String(dirtyLastHeadId || currentHeadId || '');
               setRowStatus(
                 sid,
                 'deleted',
@@ -7410,7 +8349,7 @@
               pbar.style.width = '100%';
               pbar.style.background = '#16a34a';
               statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
-              statusBadge.textContent = `Saved #${item.slNo || item.index + 1}: TBE = ${formatEditableQty(
+              statusBadge.textContent = `Saved #${liveItem.slNo || liveItem.index + 1}: TBE = ${formatEditableQty(
                 finalQty
               )}`;
             }
@@ -7438,7 +8377,7 @@
               res.error || 'Detailed split-ups exist — edit in Split-Up Card'
             );
             statusBadge.className = 'p3h-re-status-badge p3h-re-status-warn';
-            statusBadge.textContent = `#${item.slNo || item.index + 1} has detailed split-ups — opened Split-Up Card`;
+            statusBadge.textContent = `#${liveItem.slNo || liveItem.index + 1} has detailed split-ups — opened Split-Up Card`;
           } else {
             if (res.sessionExpired) hasSessionExpired = true;
             const prevCommitted = committedTbeBySpecId.has(sid) ? committedTbeBySpecId.get(sid) : null;
@@ -8000,14 +8939,17 @@
         return;
       }
 
-      const tr = e.target && e.target.closest ? e.target.closest('tr.p3h-re-row') : null;
+      const cb = e.target && e.target.closest ? e.target.closest('.p3h-re-cb') : null;
+      if (!cb) return;
+      const tr = cb.closest ? cb.closest('tr.p3h-re-row') : null;
       if (!tr || tr.style.display === 'none') return;
       const sid = tr.getAttribute('data-specid');
-      if (savingRowIds.has(sid)) return;
+      if (savingRowIds.has(sid)) {
+        syncSelectionUi();
+        return;
+      }
       const idx = parseInt(tr.getAttribute('data-idx'), 10);
-      const cb = tr.querySelector('.p3h-re-cb');
-      const isCb = e.target === cb;
-      const targetState = isCb ? Boolean(cb && cb.checked) : !selectedSet.has(sid);
+      const targetState = Boolean(cb.checked);
 
       if (e.shiftKey && lastClickedIndex !== null) {
         const visibleByIdx = rowNodes
@@ -8041,10 +8983,12 @@
 
     scanBtn.addEventListener('click', async () => {
       if (uiState.isRunning || savingRowIds.size > 0) return;
+      const intendedHeadId = String(currentHeadId || '');
+      await awaitActiveHeadingSwitch();
+      await pauseAndAwaitBackgroundSync();
+      if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId) return;
       const targets = getVisibleItems();
       if (targets.length === 0) return;
-
-      await pauseAndAwaitBackgroundSync();
       const t0 = Date.now();
       setRunningUi(true, 'Checking TBE...', {
         indeterminate: false,
@@ -8155,6 +9099,7 @@
     });
 
     async function runDeleteBatch(batchItems, useCache) {
+      await awaitActiveHeadingSwitch();
       await pauseAndAwaitBackgroundSync();
       const t0 = Date.now();
       setRunningUi(true, 'Clearing TBE...', {
@@ -8195,6 +9140,7 @@
             hasDirtyPortalChanges = true;
             if (res.headid) dirtyLastHeadId = res.headid;
             dirtyLastHeadSpecId = item.headspecid;
+            dirtyPortalHeadIdAtEdit = String(dirtyLastHeadId || currentHeadId || '');
             updateLocalModelAfterTbeChange(item, 0);
             setRowTbeInputValue(item.headspecid, 0, false);
             syncRowSplitLockUi(item.headspecid);
@@ -8247,6 +9193,7 @@
         hasDirtyPortalChanges = true;
         if (delSummary.lastHeadId) dirtyLastHeadId = delSummary.lastHeadId;
         if (delSummary.lastHeadSpecId) dirtyLastHeadSpecId = delSummary.lastHeadSpecId;
+        dirtyPortalHeadIdAtEdit = String(dirtyLastHeadId || currentHeadId || '');
       }
 
       lastFailedItems = batchItems.filter((it) => {
@@ -8286,9 +9233,13 @@
       scheduleBackgroundHeadingPreSync(1100);
     }
 
-    deleteBtn.addEventListener('click', () => {
+    deleteBtn.addEventListener('click', async () => {
       if (uiState.isRunning || savingRowIds.size > 0 || selectedSet.size === 0) return;
+      const intendedHeadId = String(currentHeadId || '');
+      await awaitActiveHeadingSwitch();
+      if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId) return;
       const toProcess = items.filter((it) => selectedSet.has(it.headspecid));
+      if (toProcess.length === 0) return;
       const hName = extracted.headingName || 'current heading';
       const ok = confirm(
         `Clear all "To Be Executed" measurements for ${toProcess.length} selected item(s) under "${hName}"?\n\nExecuted (e-MBook) measurements will NOT be affected.`
@@ -8297,8 +9248,13 @@
       runDeleteBatch(toProcess, true);
     });
 
-    retryBtn.addEventListener('click', () => {
+    retryBtn.addEventListener('click', async () => {
       if (uiState.isRunning || savingRowIds.size > 0 || lastFailedItems.length === 0) return;
+      const intendedHeadId = String(currentHeadId || '');
+      await awaitActiveHeadingSwitch();
+      if (!uiState.modalActive || String(currentHeadId || '') !== intendedHeadId || lastFailedItems.length === 0) {
+        return;
+      }
       runDeleteBatch(lastFailedItems.slice(), false);
     });
 
@@ -8520,16 +9476,34 @@
 
     if (typeof MutationObserver !== 'undefined' && document.body) {
       let timer = null;
+      const isNodeInternal = (node) => {
+        if (!node) return true;
+        if (node.nodeType === 3) {
+          return !String(node.nodeValue || '').trim();
+        }
+        if (node.nodeType !== 1) return true;
+        return Boolean(
+          (typeof node.matches === 'function' && node.matches(RE_INTERNAL_SELECTOR)) ||
+            (typeof node.closest === 'function' && node.closest(RE_INTERNAL_SELECTOR))
+        );
+      };
       const observer = new MutationObserver((mutations) => {
         const onlyInternal = mutations.every((m) => {
           const t = m.target;
-          return Boolean(t && t.closest && t.closest(RE_INTERNAL_SELECTOR));
+          if (t && t.closest && t.closest(RE_INTERNAL_SELECTOR)) return true;
+          const added = m.addedNodes ? Array.from(m.addedNodes) : [];
+          const removed = m.removedNodes ? Array.from(m.removedNodes) : [];
+          if (added.length === 0 && removed.length === 0) return false;
+          return added.every(isNodeInternal) && removed.every(isNodeInternal);
         });
         if (onlyInternal) return;
         if (timer) clearTimeout(timer);
-        timer = setTimeout(syncReTriggerButton, 180);
+        timer = setTimeout(syncReTriggerButton, 80);
       });
       observer.observe(document.body, { childList: true, subtree: true });
+      document.addEventListener('p3h:re:refreshed', () => {
+        syncReTriggerButton();
+      });
       syncReTriggerButton();
     }
   }
@@ -8580,6 +9554,9 @@
     formatModalMbookCellHtml,
     formatModalTbeCellHtml,
     fetchReHeadingHelperData,
+    upsertCachedHeadingSpecSnapshot,
+    getCachedHeadingSpecSnapshot,
+    applyOptimisticRePagePatch,
     loadMbookPendingEntries,
     saveMbookPendingEntry,
     deleteMbookPendingRows,
