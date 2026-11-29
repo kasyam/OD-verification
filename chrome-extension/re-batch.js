@@ -2421,6 +2421,167 @@
     return { rows, bySpecId };
   }
 
+  /**
+   * Compares two row diagnostic models from `buildReHelperRowModel` and returns granular change flags.
+   */
+  function diffReHelperRowModels(prevModel, nextModel) {
+    const p = prevModel && typeof prevModel === 'object' ? prevModel : null;
+    const n = nextModel && typeof nextModel === 'object' ? nextModel : null;
+    if (!p && !n) {
+      return {
+        anyChanged: false,
+        dprChanged: false,
+        mbookChanged: false,
+        execChanged: false,
+        tbeChanged: false,
+        tbeMetaChanged: false,
+        balChanged: false,
+        devChanged: false,
+      };
+    }
+    if (!p || !n) {
+      return {
+        anyChanged: true,
+        dprChanged: true,
+        mbookChanged: true,
+        execChanged: true,
+        tbeChanged: true,
+        tbeMetaChanged: true,
+        balChanged: true,
+        devChanged: true,
+      };
+    }
+
+    const numChanged = (a, b, eps) => {
+      const aMissing = a === null || a === undefined || !Number.isFinite(Number(a));
+      const bMissing = b === null || b === undefined || !Number.isFinite(Number(b));
+      if (aMissing && bMissing) return false;
+      if (aMissing !== bMissing) return true;
+      return Math.abs(Number(a) - Number(b)) > eps;
+    };
+
+    const dprChanged =
+      numChanged(p.dprQty, n.dprQty, QTY_EPS) || Boolean(p.isExtraItem) !== Boolean(n.isExtraItem);
+
+    const mbookChanged =
+      Boolean(p.hasMbookSource) !== Boolean(n.hasMbookSource) ||
+      numChanged(p.mbookTotalQty, n.mbookTotalQty, QTY_EPS) ||
+      numChanged(p.mbookAcceptedQty, n.mbookAcceptedQty, QTY_EPS) ||
+      numChanged(p.mbookPendingQty, n.mbookPendingQty, QTY_EPS) ||
+      Number(p.mbookPendingCount || 0) !== Number(n.mbookPendingCount || 0) ||
+      Boolean(p.hasPendingAe) !== Boolean(n.hasPendingAe) ||
+      Boolean(p.hasUnsyncedMbook) !== Boolean(n.hasUnsyncedMbook) ||
+      (Boolean(n.hasUnsyncedMbook) && numChanged(p.reExecutedQty, n.reExecutedQty, QTY_EPS));
+
+    const execChanged = numChanged(p.reExecutedQty, n.reExecutedQty, QTY_EPS);
+    const tbeChanged = numChanged(p.reTbeQty, n.reTbeQty, QTY_EPS);
+    const tbeMetaChanged = Boolean(p.isDoubledTbe) !== Boolean(n.isDoubledTbe);
+    const balChanged = numChanged(p.dprBalanceQty, n.dprBalanceQty, QTY_EPS);
+
+    const pDev = p.deviation && typeof p.deviation === 'object' ? p.deviation : null;
+    const nDev = n.deviation && typeof n.deviation === 'object' ? n.deviation : null;
+    const devChanged =
+      Boolean(pDev) !== Boolean(nDev) ||
+      Boolean(
+        pDev &&
+          nDev &&
+          (String(pDev.kind || '') !== String(nDev.kind || '') ||
+            String(pDev.label || '') !== String(nDev.label || '') ||
+            numChanged(pDev.deltaQty, nDev.deltaQty, QTY_EPS))
+      ) ||
+      numChanged(p.dprQty, n.dprQty, QTY_EPS) ||
+      numChanged(p.reTotalQty, n.reTotalQty, QTY_EPS);
+
+    const anyChanged = Boolean(
+      dprChanged ||
+        mbookChanged ||
+        execChanged ||
+        tbeChanged ||
+        tbeMetaChanged ||
+        balChanged ||
+        devChanged
+    );
+
+    return {
+      anyChanged,
+      dprChanged,
+      mbookChanged,
+      execChanged,
+      tbeChanged,
+      tbeMetaChanged,
+      balChanged,
+      devChanged,
+    };
+  }
+
+  /**
+   * Returns true if a modal row currently has user-modified or in-flight UI state pending update.
+   */
+  function isReRowPendingUiUpdate(rowState) {
+    const s = rowState && typeof rowState === 'object' ? rowState : null;
+    if (!s) return false;
+    if (
+      s.isSaving ||
+      s.isFocused ||
+      s.isInvalid ||
+      s.isSplitActive ||
+      s.hasUnsavedSplitDrafts ||
+      s.rowStatus === 'active' ||
+      s.rowStatus === 'error'
+    ) {
+      return true;
+    }
+    if (s.inputValue !== undefined) {
+      const curInput = String(s.inputValue == null ? '' : s.inputValue).trim();
+      const committedStr = formatEditableQty(s.committedTbeQty);
+      if (curInput !== committedStr) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Partitions spec items into unchanged rows, pending UI rows to skip, and changed untouched rows to patch.
+   */
+  function planReBackgroundPatch(specItems, prevModelBySpecId, nextModelBySpecId, getRowUiState) {
+    const list = Array.isArray(specItems) ? specItems : [];
+    const prevMap = prevModelBySpecId instanceof Map ? prevModelBySpecId : new Map();
+    const nextMap = nextModelBySpecId instanceof Map ? nextModelBySpecId : new Map();
+    const patchedRows = [];
+    const unchangedSpecIds = [];
+    const skippedPendingSpecIds = [];
+
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (!it || !it.headspecid) continue;
+      const sid = String(it.headspecid);
+      const prevModel = prevMap.get(sid) || null;
+      const nextModel = nextMap.get(sid) || null;
+      const diff = diffReHelperRowModels(prevModel, nextModel);
+      if (!diff.anyChanged) {
+        unchangedSpecIds.push(sid);
+        continue;
+      }
+      const uiObj = typeof getRowUiState === 'function' ? getRowUiState(sid) : null;
+      if (isReRowPendingUiUpdate(uiObj)) {
+        skippedPendingSpecIds.push(sid);
+        continue;
+      }
+      patchedRows.push({
+        headspecid: sid,
+        item: it,
+        diff,
+        prevModel,
+        nextModel,
+      });
+    }
+
+    return {
+      patchedRows,
+      unchangedSpecIds,
+      skippedPendingSpecIds,
+    };
+  }
+
   function sumDeviationTotals(devParsed) {
     let dprTotalAmt = 0;
     let reTotalAmt = 0;
@@ -2599,7 +2760,221 @@
     pendingAeByActivityId: new Map(),
     pendingEntriesAeByActivityId: new Map(),
     dprTotalsByDprEstId: new Map(),
+    sessionFreshDprEstIds: new Set(),
+    sessionFreshActivityIds: new Set(),
   };
+
+  let reCacheHydrated = false;
+  let reCacheHydratePromise = null;
+  const touchedReEstIds = new Set();
+
+  function formatCachedAgeLabel(fetchedAt, nowMs) {
+    const ts = Number(fetchedAt) || 0;
+    if (!ts) return 'cached';
+    const now = Number(nowMs) || Date.now();
+    const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
+    if (diffSec < 60) return 'just now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    const diffDays = Math.floor(diffHr / 24);
+    return `${diffDays}d ago`;
+  }
+
+  function serializeBundle(bundle) {
+    if (db && typeof db.serializeReHelperBundle === 'function') {
+      return db.serializeReHelperBundle(bundle);
+    }
+    if (!bundle || typeof bundle !== 'object') return null;
+    const mapFields = [
+      'devBySpecId',
+      'devBySlAndCode',
+      'dprQtyBySpecId',
+      'mbookTotalsBySpecId',
+      'mbookPendingBySpecId',
+      'mbookPendingEntriesBySpecId',
+    ];
+    const ctx = bundle.context && typeof bundle.context === 'object' ? bundle.context : {};
+    const snap = bundle.specSnapshot && typeof bundle.specSnapshot === 'object' ? bundle.specSnapshot : null;
+    const reEstId = String(bundle.reEstId || ctx.reEstId || '').trim();
+    const headId = String(ctx.headId || (snap && snap.headId) || '').trim();
+    const out = {
+      ...bundle,
+      cacheKey: String(bundle.cacheKey || (reEstId && headId ? `${reEstId}|${headId}` : '')).trim(),
+      reEstId,
+    };
+    delete out.hydratedFromDb;
+    for (let i = 0; i < mapFields.length; i++) {
+      const f = mapFields[i];
+      if (out[f] instanceof Map) out[f] = Array.from(out[f].entries());
+      else if (out[f] === null && f === 'mbookTotalsBySpecId') out[f] = null;
+      else if (!Array.isArray(out[f])) out[f] = f === 'mbookTotalsBySpecId' ? null : [];
+    }
+    return out;
+  }
+
+  function deserializeBundle(record) {
+    if (db && typeof db.deserializeReHelperBundle === 'function') {
+      return db.deserializeReHelperBundle(record);
+    }
+    if (!record || typeof record !== 'object') return null;
+    const mapFields = [
+      'devBySpecId',
+      'devBySlAndCode',
+      'dprQtyBySpecId',
+      'mbookTotalsBySpecId',
+      'mbookPendingBySpecId',
+      'mbookPendingEntriesBySpecId',
+    ];
+    const out = { ...record };
+    for (let i = 0; i < mapFields.length; i++) {
+      const f = mapFields[i];
+      if (Array.isArray(out[f])) out[f] = new Map(out[f]);
+      else if (out[f] === null && f === 'mbookTotalsBySpecId') out[f] = null;
+      else if (!(out[f] instanceof Map)) out[f] = new Map();
+    }
+    return out;
+  }
+
+  function persistHelperBundle(bundle, dbClient) {
+    const client = dbClient || db;
+    if (!client || typeof client.putReHelperBundle !== 'function' || !bundle) return Promise.resolve(null);
+    const serialized = serializeBundle(bundle);
+    if (!serialized || !serialized.cacheKey || !serialized.reEstId) return Promise.resolve(null);
+    touchedReEstIds.add(String(serialized.reEstId));
+    return client.putReHelperBundle(serialized).catch(() => null);
+  }
+
+  async function hydrateReHelperCacheFromDb(options) {
+    const opts = options || {};
+    const targetCache = opts.cache || helperCache;
+    const client = opts.dbApi || db;
+    if (!client || typeof client.getAllReHelperBundles !== 'function') {
+      return { ok: false, hydratedCount: 0 };
+    }
+    let records;
+    try {
+      records = await client.getAllReHelperBundles();
+    } catch (_err) {
+      return { ok: false, hydratedCount: 0 };
+    }
+    if (!Array.isArray(records) || records.length === 0) {
+      return { ok: true, hydratedCount: 0 };
+    }
+
+    let hydratedCount = 0;
+    const newestByActivityId = new Map();
+    const hydratedProjectIds = new Set();
+
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      const bundle = deserializeBundle(rec);
+      if (!bundle) continue;
+      const ctx = bundle.context && typeof bundle.context === 'object' ? bundle.context : {};
+      const reEstId = String(rec.reEstId || ctx.reEstId || '').trim();
+      const headId = String(ctx.headId || (bundle.specSnapshot && bundle.specSnapshot.headId) || '').trim();
+      const key = String(rec.cacheKey || (reEstId && headId ? `${reEstId}|${headId}` : '')).trim();
+      if (!key) continue;
+
+      bundle.cacheKey = key;
+      bundle.hydratedFromDb = true;
+      if (reEstId) hydratedProjectIds.add(reEstId);
+
+      const existing = targetCache.byHeadingKey instanceof Map ? targetCache.byHeadingKey.get(key) : null;
+      if (!existing || (Number(existing.fetchedAt) || 0) < (Number(bundle.fetchedAt) || 0)) {
+        if (!(targetCache.byHeadingKey instanceof Map)) targetCache.byHeadingKey = new Map();
+        targetCache.byHeadingKey.set(key, bundle);
+        hydratedCount++;
+      }
+
+      if (bundle.specSnapshot && reEstId && headId) {
+        if (!(targetCache.specByHeadingKey instanceof Map)) targetCache.specByHeadingKey = new Map();
+        const existingSnap = targetCache.specByHeadingKey.get(key);
+        if (
+          !existingSnap ||
+          (Number(existingSnap.cachedAt) || 0) < (Number(bundle.specSnapshot.cachedAt) || 0)
+        ) {
+          targetCache.specByHeadingKey.set(key, bundle.specSnapshot);
+        }
+      }
+
+      if (bundle.dprTotals && ctx.dprEstId) {
+        if (!(targetCache.dprTotalsByDprEstId instanceof Map)) {
+          targetCache.dprTotalsByDprEstId = new Map();
+        }
+        if (!targetCache.dprTotalsByDprEstId.has(ctx.dprEstId)) {
+          targetCache.dprTotalsByDprEstId.set(ctx.dprEstId, bundle.dprTotals);
+        }
+      }
+
+      const actId = String(ctx.activityId || '').trim();
+      if (actId) {
+        const prevAct = newestByActivityId.get(actId);
+        if (!prevAct || (Number(bundle.fetchedAt) || 0) > (Number(prevAct.fetchedAt) || 0)) {
+          newestByActivityId.set(actId, bundle);
+        }
+      }
+    }
+
+    newestByActivityId.forEach((b, actId) => {
+      if (b.mbookPendingBySpecId instanceof Map && targetCache.pendingAeByActivityId instanceof Map) {
+        if (!targetCache.pendingAeByActivityId.has(actId)) {
+          targetCache.pendingAeByActivityId.set(actId, b.mbookPendingBySpecId);
+        }
+      }
+      if (
+        b.mbookPendingEntriesBySpecId instanceof Map &&
+        targetCache.pendingEntriesAeByActivityId instanceof Map
+      ) {
+        if (!targetCache.pendingEntriesAeByActivityId.has(actId)) {
+          targetCache.pendingEntriesAeByActivityId.set(actId, b.mbookPendingEntriesBySpecId);
+        }
+      }
+    });
+
+    const activeReEstId = String(opts.reEstId || '').trim();
+    if (
+      activeReEstId &&
+      hydratedProjectIds.has(activeReEstId) &&
+      typeof client.getReHelperBundles === 'function' &&
+      !touchedReEstIds.has(activeReEstId)
+    ) {
+      touchedReEstIds.add(activeReEstId);
+      client.getReHelperBundles(activeReEstId).catch(() => {});
+    }
+
+    return { ok: true, hydratedCount };
+  }
+
+  function ensureReCacheHydrated(doc) {
+    if (reCacheHydrated) return Promise.resolve({ ok: true, hydratedCount: 0 });
+    if (reCacheHydratePromise) return reCacheHydratePromise;
+    let activeReEstId = '';
+    if (doc) {
+      try {
+        activeReEstId = resolveReWorkContext(doc, {}).reEstId || '';
+      } catch (_e) {}
+    }
+    reCacheHydratePromise = hydrateReHelperCacheFromDb({
+      cache: helperCache,
+      dbApi: db,
+      reEstId: activeReEstId,
+    })
+      .then((res) => {
+        reCacheHydrated = true;
+        if (res && res.hydratedCount > 0 && hasDocument && isReEditorPresent(document)) {
+          uiState.lastBtnSig = '';
+          syncReTriggerButton();
+        }
+        return res;
+      })
+      .catch(() => {
+        reCacheHydrated = true;
+        return { ok: false, hydratedCount: 0 };
+      });
+    return reCacheHydratePromise;
+  }
 
   function makeHelperCacheKey(reEstId, headId) {
     return `${String(reEstId || '').trim()}|${String(headId || '').trim()}`;
@@ -2745,6 +3120,9 @@
     if (cache.pendingEntriesAeByActivityId instanceof Map) {
       cache.pendingEntriesAeByActivityId.set(actId, nextEntriesMap);
     }
+    if (cache.sessionFreshActivityIds instanceof Set) {
+      cache.sessionFreshActivityIds.add(actId);
+    }
     if (!(cache.byHeadingKey instanceof Map)) return;
 
     cache.byHeadingKey.forEach((bundle) => {
@@ -2773,6 +3151,9 @@
 
       bundle.mbookPendingBySpecId = nextPendingMap;
       bundle.mbookPendingEntriesBySpecId = nextEntriesMap;
+      if (cache === helperCache) {
+        persistHelperBundle(bundle);
+      }
     });
   }
 
@@ -2833,6 +3214,10 @@
       return null;
     };
 
+    if (cache === helperCache && !reCacheHydrated) {
+      await ensureReCacheHydrated(doc);
+    }
+
     if (!opts.forceRefresh && cache.byHeadingKey.has(cacheKey)) {
       const cachedBundle = cache.byHeadingKey.get(cacheKey);
       const cachedSnap =
@@ -2846,6 +3231,16 @@
           cache.dprTotalsByDprEstId.get(ctx.dprEstId)) ||
         cachedBundle.dprTotals ||
         null;
+      if (
+        cache === helperCache &&
+        ctx.reEstId &&
+        !touchedReEstIds.has(String(ctx.reEstId)) &&
+        db &&
+        typeof db.getReHelperBundles === 'function'
+      ) {
+        touchedReEstIds.add(String(ctx.reEstId));
+        db.getReHelperBundles(String(ctx.reEstId)).catch(() => {});
+      }
       if (!opts.prefetchSpecHtml || cachedBundle.specSnapshot || !ctx.headId) {
         return { ok: true, fromCache: true, context: ctx, bundle: cachedBundle };
       }
@@ -2854,7 +3249,8 @@
     let didMutateSession = false;
     let sessionExpired = false;
     let aborted = false;
-    let prefetchedSpecSnapshot = getCachedHeadingSpecSnapshot(ctx.reEstId, ctx.headId, cache);
+    const existingSpecSnapshot = getCachedHeadingSpecSnapshot(ctx.reEstId, ctx.headId, cache);
+    let prefetchedSpecSnapshot = opts.forceRefresh ? null : existingSpecSnapshot;
     let devParsed = { ok: false, items: [], bySpecId: new Map(), bySlAndCode: new Map() };
     let dprFallback = { ok: true, dprQtyBySpecId: new Map() };
     let dprTotals = null;
@@ -2933,8 +3329,11 @@
           if (prefetchedSpecSnapshot.pageTotals) {
             cachedBundle.pageTotals = prefetchedSpecSnapshot.pageTotals;
           }
+          if (cache === helperCache) {
+            persistHelperBundle(cachedBundle);
+          }
         }
-        return { ok: true, fromCache: false, context: ctx, bundle: cachedBundle };
+        return { ok: true, fromCache: true, context: ctx, bundle: cachedBundle };
       }
 
       if (ctx.reEstId && !ctx.activityId) {
@@ -3026,7 +3425,12 @@
       }
 
       if (ctx.dprEstId && cache.dprTotalsByDprEstId instanceof Map) {
-        if (!opts.forceRefresh && cache.dprTotalsByDprEstId.has(ctx.dprEstId)) {
+        const canReuseSessionDpr = Boolean(
+          opts.reuseSessionSharedCaches &&
+            cache.sessionFreshDprEstIds instanceof Set &&
+            cache.sessionFreshDprEstIds.has(ctx.dprEstId)
+        );
+        if ((!opts.forceRefresh || canReuseSessionDpr) && cache.dprTotalsByDprEstId.has(ctx.dprEstId)) {
           dprTotals = cache.dprTotalsByDprEstId.get(ctx.dprEstId);
         } else {
           if (shouldAbort && shouldAbort()) {
@@ -3059,6 +3463,9 @@
             if (parsedDprTotals.ok) {
               dprTotals = parsedDprTotals;
               cache.dprTotalsByDprEstId.set(ctx.dprEstId, dprTotals);
+              if (cache.sessionFreshDprEstIds instanceof Set) {
+                cache.sessionFreshDprEstIds.add(ctx.dprEstId);
+              }
             }
           } catch (subErr) {
             handleNonFatalSubFetchError('Original DPR totals', subErr);
@@ -3105,7 +3512,12 @@
           aborted = true;
           return { ok: false, aborted: true };
         }
-        if (!opts.forceRefresh && cache.pendingAeByActivityId.has(ctx.activityId)) {
+        const canReuseSessionPend = Boolean(
+          opts.reuseSessionSharedCaches &&
+            cache.sessionFreshActivityIds instanceof Set &&
+            cache.sessionFreshActivityIds.has(ctx.activityId)
+        );
+        if ((!opts.forceRefresh || canReuseSessionPend) && cache.pendingAeByActivityId.has(ctx.activityId)) {
           mbPending = {
             ok: true,
             pendingBySpecId: cache.pendingAeByActivityId.get(ctx.activityId),
@@ -3129,6 +3541,9 @@
               cache.pendingAeByActivityId.set(ctx.activityId, mbPending.pendingBySpecId);
               if (cache.pendingEntriesAeByActivityId instanceof Map) {
                 cache.pendingEntriesAeByActivityId.set(ctx.activityId, mbPending.entriesBySpecId);
+              }
+              if (cache.sessionFreshActivityIds instanceof Set) {
+                cache.sessionFreshActivityIds.add(ctx.activityId);
               }
             } else {
               warnings.push(mbPending.error || 'AE pending MBook check failed');
@@ -3173,6 +3588,7 @@
     const bundle = {
       cacheKey,
       fetchedAt: Date.now(),
+      hydratedFromDb: false,
       context: ctx,
       hasDevSource: Boolean(devParsed.ok && devParsed.items.length > 0),
       hasMbookSource: Boolean(mbTotals.ok),
@@ -3187,13 +3603,16 @@
         mbPending.ok && mbPending.entriesBySpecId instanceof Map
           ? mbPending.entriesBySpecId
           : new Map(),
-      specSnapshot: prefetchedSpecSnapshot || null,
+      specSnapshot: prefetchedSpecSnapshot || existingSpecSnapshot || null,
       warnings,
     };
 
     cache.byHeadingKey.set(cacheKey, bundle);
-    if (cache === helperCache && String(ctx.reEstId || '').trim()) {
-      pruneMapByEstimatePrefix(cache.byHeadingKey, `${String(ctx.reEstId).trim()}|`);
+    if (cache === helperCache) {
+      if (String(ctx.reEstId || '').trim()) {
+        pruneMapByEstimatePrefix(cache.byHeadingKey, `${String(ctx.reEstId).trim()}|`);
+      }
+      persistHelperBundle(bundle);
     }
     return { ok: true, fromCache: false, context: ctx, bundle };
   }
@@ -4776,7 +5195,7 @@
       }
 
       const chipsHtml = renderInlineHelperHtml(model);
-      const sig = `${bundle.fetchedAt}|${it.headspecid}|${chipsHtml.length}`;
+      const sig = `${it.headspecid}|${chipsHtml}`;
       let box = wz.querySelector('.p3h-re-item-helper');
       if (box && box.getAttribute('data-p3h-helper-sig') === sig) {
         rendered++;
@@ -5118,6 +5537,8 @@
     const dirtyHeadsBySpecId = new Map();
     const rowStatuses = new Map();
     const savingRowIds = new Set();
+    const deferredRevalSpecIds = new Set();
+    const bgFailedHeadKeys = new Set();
     let rowMutationChain = Promise.resolve();
     let skipBlurSpecId = '';
     let hasDirtyPortalChanges = false;
@@ -5773,6 +6194,7 @@
     function updateLocalModelAfterTbeChange(item, nextTbeQty) {
       if (!item || !item.headspecid) return;
       const sid = item.headspecid;
+      deferredRevalSpecIds.delete(sid);
       const roundedTbe = roundQty3(nextTbeQty);
       const prevCommitted = committedTbeBySpecId.has(sid) ? committedTbeBySpecId.get(sid) : null;
 
@@ -5874,6 +6296,9 @@
         const editWorkCtx = resolveReWorkContext(document, ctx);
         if (editWorkCtx.reEstId && currentHeadId) {
           upsertCachedHeadingSpecSnapshot(editWorkCtx.reEstId, currentHeadId, extracted, pageTotals, helperCache);
+        }
+        if (currentBundle) {
+          persistHelperBundle(currentBundle);
         }
       }
       syncSelectionUi();
@@ -6071,6 +6496,200 @@
       syncSelectionUi();
     }
 
+    function hasUnsavedSplitEditsForSpec(sid) {
+      const headMap = dirtyHeadsBySpecId.get(sid);
+      if (!headMap) return false;
+      for (const d of headMap.values()) {
+        if (d && (d.dirty || d.isNew)) return true;
+      }
+      return false;
+    }
+
+    function getRowUiPendingState(sid) {
+      const tr = tbody.querySelector(`tr[data-specid="${sid}"]`);
+      const inp = tr ? tr.querySelector('.p3h-re-tbe-input') : null;
+      return {
+        isSaving: savingRowIds.has(sid),
+        isFocused: Boolean(inp && document.activeElement === inp),
+        isInvalid: Boolean(inp && hasClass(inp, 'p3h-re-input-invalid')),
+        inputValue: inp ? inp.value : undefined,
+        committedTbeQty: committedTbeBySpecId.has(sid) ? committedTbeBySpecId.get(sid) : null,
+        isSplitActive: activeSplitSpecId === sid,
+        hasUnsavedSplitDrafts: hasUnsavedSplitEditsForSpec(sid),
+        rowStatus: rowStatuses.get(sid) || '',
+      };
+    }
+
+    function patchSingleModalRowFromModel(sid, nextModel, diff) {
+      if (!sid || !diff || !diff.anyChanged) return;
+      const tr = tbody.querySelector(`tr[data-specid="${sid}"]`);
+      const it = itemBySpecId.get(sid);
+      if (!tr) return;
+
+      if (diff.dprChanged) {
+        const dprTd = tr.querySelector('.p3h-re-col-dpr');
+        if (dprTd) dprTd.innerHTML = formatModalDprCellHtml(nextModel);
+      }
+      if (diff.mbookChanged) {
+        const mbTd = tr.querySelector('.p3h-re-col-mbook');
+        if (mbTd) mbTd.innerHTML = formatModalMbookCellHtml(nextModel, sid);
+      }
+      if (diff.execChanged) {
+        const exTd = tr.querySelector('.p3h-re-col-exec');
+        if (exTd) exTd.innerHTML = formatModalExecCellHtml(nextModel);
+      }
+      if (diff.devChanged) {
+        const devTd = tr.querySelector('.p3h-re-col-dev');
+        if (devTd) devTd.innerHTML = formatModalDevCellHtml(nextModel, it);
+      }
+      if (diff.tbeMetaChanged) {
+        const inp = tr.querySelector('.p3h-re-tbe-input');
+        if (inp) {
+          inp.classList.toggle('p3h-re-tbe-doubled', Boolean(nextModel && nextModel.isDoubledTbe));
+          if (nextModel && nextModel.isDoubledTbe) {
+            inp.setAttribute('title', 'Doubled: TBE equals DPR while Executed > 0');
+          } else {
+            inp.removeAttribute('title');
+          }
+        }
+      }
+      if (diff.balChanged) {
+        const balBtn = tr.querySelector('.p3h-re-row-bal-btn');
+        if (balBtn) {
+          const hasBal = Boolean(nextModel && nextModel.dprBalanceQty !== null);
+          balBtn.disabled = !hasBal;
+          balBtn.title = hasBal
+            ? `Set TBE to balance DPR (${formatEditableQty(nextModel.dprBalanceQty)} = max(0, DPR − Exec))`
+            : 'Load DPR & MBook to calculate DPR balance';
+        }
+      }
+      if (
+        (diff.tbeChanged || diff.execChanged) &&
+        nextModel &&
+        nextModel.reTotalQty !== null &&
+        it &&
+        Math.abs((Number(it.qty) || 0) - nextModel.reTotalQty) > QTY_EPS
+      ) {
+        const newTotalQty = roundQty3(nextModel.reTotalQty);
+        it.qty = newTotalQty;
+        const unit = extractQtyUnit(it.qtyText);
+        it.qtyText = unit ? `${newTotalQty.toFixed(1)} ${unit}` : String(newTotalQty);
+        const rate = parseUnitRateNumber(it.rateText);
+        if (rate !== null) {
+          it.amount = Math.round(newTotalQty * rate * 100) / 100;
+          it.amountText = '₹' + formatInr(it.amount);
+        }
+        const amtTd = tr.querySelector('.p3h-re-col-amt');
+        if (amtTd) amtTd.innerHTML = formatModalAmtCellHtml(it);
+      }
+      if (diff.tbeChanged && nextModel && nextModel.reTbeQty !== null) {
+        setRowTbeInputValue(sid, nextModel.reTbeQty, true);
+        const curStatus = rowStatuses.get(sid);
+        if (curStatus !== 'deleted' && curStatus !== 'error' && curStatus !== 'active') {
+          if (nextModel.reTbeQty <= QTY_EPS) {
+            cachedIdsBySpecId.set(sid, []);
+            setRowStatus(
+              sid,
+              'skipped',
+              `<span class="p3h-re-pill-skip">⊘ TBE = 0</span>`,
+              'Deviation statement reports TBE = 0'
+            );
+          } else {
+            setRowStatus(
+              sid,
+              'checked',
+              `<span class="p3h-re-pill-info">TBE: ${escapeHtml(formatQty(nextModel.reTbeQty))}</span>`,
+              'To Be Executed quantity from Deviation Statement'
+            );
+          }
+        }
+        syncRowSplitLockUi(sid);
+      }
+    }
+
+    function applyBackgroundRevalidatedBundleToModal(freshBundle) {
+      if (!freshBundle || !uiState.modalActive || uiState.isRunning) return;
+      const prevModelBySpecId = helperModelBySpecId;
+      const nextModelBySpecId = buildReHelperRowModel(items, freshBundle).bySpecId;
+      const plan = planReBackgroundPatch(items, prevModelBySpecId, nextModelBySpecId, getRowUiPendingState);
+
+      currentBundle = freshBundle;
+      if (freshBundle.pageTotals && freshBundle.pageTotals.ok) pageTotals = freshBundle.pageTotals;
+      modalHelperBtn.textContent = 'Refresh DPR & MBook';
+
+      const mergedModelMap = new Map(nextModelBySpecId);
+      for (let i = 0; i < plan.skippedPendingSpecIds.length; i++) {
+        const sid = plan.skippedPendingSpecIds[i];
+        deferredRevalSpecIds.add(sid);
+        if (prevModelBySpecId.has(sid)) {
+          mergedModelMap.set(sid, prevModelBySpecId.get(sid));
+        }
+      }
+      helperModelBySpecId = mergedModelMap;
+
+      for (let i = 0; i < plan.patchedRows.length; i++) {
+        const entry = plan.patchedRows[i];
+        deferredRevalSpecIds.delete(entry.headspecid);
+        patchSingleModalRowFromModel(entry.headspecid, entry.nextModel, entry.diff);
+      }
+
+      if (uiState.inlineHelpersHidden) {
+        clearInlineReHelpers(document);
+      } else {
+        renderInlineReHelpers(document, freshBundle);
+      }
+
+      syncSelectionUi();
+      if (
+        plan.patchedRows.length > 0 &&
+        viewFilterSelect &&
+        viewFilterSelect.value &&
+        viewFilterSelect.value !== 'all'
+      ) {
+        applyVisibilityFilter();
+      }
+      syncReTriggerButton();
+      refreshHeadingSelectLabels('');
+
+      if (savingRowIds.size === 0) {
+        const doubledCnt = Array.from(helperModelBySpecId.values()).filter((m) => m.isDoubledTbe).length;
+        const pendCnt = Array.from(helperModelBySpecId.values()).filter((m) => m.hasPendingAe).length;
+        const hasWarns = Array.isArray(freshBundle.warnings) && freshBundle.warnings.length > 0;
+        pbar.style.width = '100%';
+        pbar.style.background = hasWarns ? '#d97706' : '#16a34a';
+        statusBadge.style.display = 'inline-block';
+        statusBadge.className = `p3h-re-status-badge ${
+          hasWarns ? 'p3h-re-status-warn' : 'p3h-re-status-ok'
+        }`;
+        const lead =
+          plan.patchedRows.length > 0
+            ? `Synced live (updated ${plan.patchedRows.length})`
+            : 'Verified live';
+        const keptSuffix =
+          plan.skippedPendingSpecIds.length > 0
+            ? ` · ${plan.skippedPendingSpecIds.length} pending kept`
+            : '';
+        statusBadge.textContent = `${lead}: ${doubledCnt} doubled · ${pendCnt} AE pending${keptSuffix}`;
+      }
+    }
+
+    function flushDeferredRevalForSpec(sid) {
+      if (!sid || !deferredRevalSpecIds.has(sid) || !currentBundle) return;
+      if (isReRowPendingUiUpdate(getRowUiPendingState(sid))) return;
+      deferredRevalSpecIds.delete(sid);
+      const item = itemBySpecId.get(sid);
+      if (!item) return;
+      const prevModel = helperModelBySpecId.get(sid) || null;
+      const freshModel = buildReHelperRowModel([item], currentBundle).bySpecId.get(sid) || null;
+      if (freshModel) helperModelBySpecId.set(sid, freshModel);
+      else helperModelBySpecId.delete(sid);
+      const diff = diffReHelperRowModels(prevModel, freshModel);
+      if (diff.anyChanged) {
+        patchSingleModalRowFromModel(sid, freshModel, diff);
+        syncSelectionUi();
+      }
+    }
+
     function selectVisibleByPredicate(predicate) {
       if (uiState.isRunning || savingRowIds.size > 0 || !currentBundle) return;
       getVisibleItems().forEach((it) => {
@@ -6081,35 +6700,49 @@
       syncSelectionUi();
     }
 
-    function refreshHeadingSelectLabels(bgActiveLabel) {
+    function refreshHeadingSelectLabels(bgActiveLabel, bgMode) {
       const workCtx = resolveReWorkContext(document, ctx);
       if (headingSelect) {
         headingSelect.innerHTML = buildHeadingOptionsHtml();
         headingSelect.value = currentHeadId;
       }
       if (bgSyncPill) {
-        if (headingsList.length <= 1) {
-          bgSyncPill.style.display = 'none';
-        } else {
-          const syncedCount = headingsList.filter((h) =>
-            Boolean(
-              workCtx.reEstId &&
-                h.headId &&
-                helperCache.byHeadingKey.has(makeHelperCacheKey(workCtx.reEstId, h.headId))
-            )
-          ).length;
-          if (bgActiveLabel) {
-            bgSyncPill.textContent = `Pre-syncing ${bgActiveLabel} (${syncedCount}/${headingsList.length})`;
-            bgSyncPill.style.display = 'inline-block';
-          } else if (syncedCount > 0 && syncedCount < headingsList.length) {
-            bgSyncPill.textContent = `Pre-synced ${syncedCount}/${headingsList.length}`;
-            bgSyncPill.style.display = 'inline-block';
-          } else if (syncedCount === headingsList.length) {
-            bgSyncPill.textContent = `All ${headingsList.length} headings synced`;
-            bgSyncPill.style.display = 'inline-block';
-          } else {
-            bgSyncPill.style.display = 'none';
+        let cachedCount = 0;
+        let liveCount = 0;
+        if (workCtx.reEstId) {
+          for (let i = 0; i < headingsList.length; i++) {
+            const h = headingsList[i];
+            if (!h.headId) continue;
+            const b = helperCache.byHeadingKey.get(makeHelperCacheKey(workCtx.reEstId, h.headId));
+            if (b) {
+              cachedCount++;
+              if (!b.hydratedFromDb) liveCount++;
+            }
           }
+        }
+        if (bgMode === 'revalidate_active') {
+          bgSyncPill.textContent = 'Verifying live...';
+          bgSyncPill.style.display = 'inline-block';
+        } else if (headingsList.length <= 1) {
+          bgSyncPill.style.display = 'none';
+        } else if (bgActiveLabel) {
+          if (bgMode === 'revalidate_other') {
+            bgSyncPill.textContent = `Refreshing ${bgActiveLabel} (${liveCount}/${headingsList.length})`;
+          } else {
+            bgSyncPill.textContent = `Pre-syncing ${bgActiveLabel} (${cachedCount}/${headingsList.length})`;
+          }
+          bgSyncPill.style.display = 'inline-block';
+        } else if (cachedCount > 0 && cachedCount < headingsList.length) {
+          bgSyncPill.textContent = `Pre-synced ${cachedCount}/${headingsList.length}`;
+          bgSyncPill.style.display = 'inline-block';
+        } else if (cachedCount === headingsList.length && liveCount < headingsList.length) {
+          bgSyncPill.textContent = `Cached ${headingsList.length}/${headingsList.length} (verifying...)`;
+          bgSyncPill.style.display = 'inline-block';
+        } else if (liveCount === headingsList.length) {
+          bgSyncPill.textContent = `All ${headingsList.length} headings synced`;
+          bgSyncPill.style.display = 'inline-block';
+        } else {
+          bgSyncPill.style.display = 'none';
         }
       }
       syncActionLockUi();
@@ -6153,25 +6786,100 @@
     }
 
     function scheduleBackgroundHeadingPreSync(delayMs) {
-      if (!uiState.modalActive || headingsList.length <= 1 || hasSessionExpired) return;
+      if (!uiState.modalActive || hasSessionExpired) return;
       if (bgSyncTimer) {
         clearTimeout(bgSyncTimer);
         bgSyncTimer = null;
       }
       const workCtx = resolveReWorkContext(document, ctx);
       if (!workCtx.reEstId) return;
-      const nextHead = headingsList.find((h) => {
-        if (String(h.headId) === String(currentHeadId)) return false;
-        const key = makeHelperCacheKey(workCtx.reEstId, h.headId);
-        return (
-          !helperCache.byHeadingKey.has(key) ||
-          !getCachedHeadingSpecSnapshot(workCtx.reEstId, h.headId, helperCache)
-        );
-      });
-      if (!nextHead) {
+
+      let task = null;
+      const activeKey = currentHeadId ? makeHelperCacheKey(workCtx.reEstId, currentHeadId) : '';
+      if (
+        currentBundle &&
+        currentBundle.hydratedFromDb &&
+        currentHeadId &&
+        !bgFailedHeadKeys.has(activeKey)
+      ) {
+        const curMeta = headingsList.find((h) => String(h.headId) === String(currentHeadId));
+        task = {
+          headId: String(currentHeadId),
+          cacheKey: activeKey,
+          isActiveRevalidate: true,
+          forceRefresh: true,
+          prefetchSpecHtml: false,
+          reuseSessionSharedCaches: true,
+          bgMode: 'revalidate_active',
+          bgLabel: (curMeta && (curMeta.orderNo ? `#${curMeta.orderNo}` : curMeta.name)) || 'current heading',
+          contextOverride: {
+            headId: String(currentHeadId),
+            headOrderNo: curMeta ? curMeta.orderNo : workCtx.headOrderNo,
+            headingName: curMeta ? curMeta.name : workCtx.headingName,
+            isExtraHead: curMeta ? isExtraHeadingContext(curMeta) : Boolean(workCtx.isExtraHead),
+          },
+        };
+      } else if (headingsList.length > 1) {
+        const missingHead = headingsList.find((h) => {
+          if (String(h.headId) === String(currentHeadId)) return false;
+          const key = makeHelperCacheKey(workCtx.reEstId, h.headId);
+          if (bgFailedHeadKeys.has(key)) return false;
+          return (
+            !helperCache.byHeadingKey.has(key) ||
+            !getCachedHeadingSpecSnapshot(workCtx.reEstId, h.headId, helperCache)
+          );
+        });
+        if (missingHead) {
+          task = {
+            headId: String(missingHead.headId),
+            cacheKey: makeHelperCacheKey(workCtx.reEstId, missingHead.headId),
+            isActiveRevalidate: false,
+            forceRefresh: false,
+            prefetchSpecHtml: true,
+            reuseSessionSharedCaches: false,
+            bgMode: 'presync',
+            bgLabel: missingHead.orderNo ? `#${missingHead.orderNo}` : missingHead.name,
+            contextOverride: {
+              headId: missingHead.headId,
+              headOrderNo: missingHead.orderNo,
+              headingName: missingHead.name,
+              isExtraHead: isExtraHeadingContext(missingHead),
+            },
+          };
+        } else {
+          const staleHead = headingsList.find((h) => {
+            if (String(h.headId) === String(currentHeadId)) return false;
+            const key = makeHelperCacheKey(workCtx.reEstId, h.headId);
+            if (bgFailedHeadKeys.has(key)) return false;
+            const b = helperCache.byHeadingKey.get(key);
+            return Boolean(b && b.hydratedFromDb);
+          });
+          if (staleHead) {
+            task = {
+              headId: String(staleHead.headId),
+              cacheKey: makeHelperCacheKey(workCtx.reEstId, staleHead.headId),
+              isActiveRevalidate: false,
+              forceRefresh: true,
+              prefetchSpecHtml: true,
+              reuseSessionSharedCaches: true,
+              bgMode: 'revalidate_other',
+              bgLabel: staleHead.orderNo ? `#${staleHead.orderNo}` : staleHead.name,
+              contextOverride: {
+                headId: staleHead.headId,
+                headOrderNo: staleHead.orderNo,
+                headingName: staleHead.name,
+                isExtraHead: isExtraHeadingContext(staleHead),
+              },
+            };
+          }
+        }
+      }
+
+      if (!task) {
         refreshHeadingSelectLabels('');
         return;
       }
+
       bgAbortRequested = false;
       bgSyncTimer = setTimeout(() => {
         bgSyncTimer = null;
@@ -6182,26 +6890,35 @@
         }
         const liveRestoreCtx = resolveReWorkContext(document, ctx);
         if (!liveRestoreCtx.reEstId || String(liveRestoreCtx.reEstId) !== String(workCtx.reEstId)) return;
-        const headLabel = nextHead.orderNo ? `#${nextHead.orderNo}` : nextHead.name;
-        refreshHeadingSelectLabels(headLabel);
+        refreshHeadingSelectLabels(task.bgLabel, task.bgMode);
         bgSyncPromise = (async () => {
           try {
             const res = await fetchReHeadingHelperData({
               doc: document,
               bridgeCtx: ctx,
-              contextOverride: {
-                headId: nextHead.headId,
-                headOrderNo: nextHead.orderNo,
-                headingName: nextHead.name,
-                isExtraHead: isExtraHeadingContext(nextHead),
-              },
+              contextOverride: task.contextOverride,
               restoreCtx: liveRestoreCtx,
-              forceRefresh: false,
-              prefetchSpecHtml: true,
+              forceRefresh: task.forceRefresh,
+              prefetchSpecHtml: task.prefetchSpecHtml,
+              reuseSessionSharedCaches: task.reuseSessionSharedCaches,
               shouldAbort: () => bgAbortRequested || !canRunBackgroundPreSync(),
               shouldSkipHeadingRestore: () => bgSkipHeadingRestoreOnAbort,
             });
-            if (res && res.sessionExpired) hasSessionExpired = true;
+            if (res && res.sessionExpired) {
+              hasSessionExpired = true;
+            } else if (res && !res.ok && !res.aborted && task.cacheKey) {
+              bgFailedHeadKeys.add(task.cacheKey);
+            } else if (
+              task.isActiveRevalidate &&
+              res &&
+              res.ok &&
+              res.bundle &&
+              uiState.modalActive &&
+              !bgAbortRequested &&
+              String(currentHeadId) === String(task.headId)
+            ) {
+              applyBackgroundRevalidatedBundleToModal(res.bundle);
+            }
           } finally {
             bgSyncPromise = null;
             if (uiState.modalActive) {
@@ -6218,6 +6935,7 @@
     async function loadModalHelperData(forceRefresh, opts) {
       const cfg = opts || {};
       if (!cfg.alreadyRunning && (uiState.isRunning || savingRowIds.size > 0)) return;
+      bgFailedHeadKeys.clear();
       await awaitActiveHeadingSwitch();
       await pauseAndAwaitBackgroundSync();
       const t0 = Date.now();
@@ -6256,7 +6974,11 @@
         statusBadge.className = `p3h-re-status-badge ${
           res.bundle.warnings.length > 0 ? 'p3h-re-status-warn' : 'p3h-re-status-ok'
         }`;
-        statusBadge.textContent = `Loaded (${elapsedSec}s): ${doubledCnt} doubled · ${pendCnt} AE pending`;
+        const statusPrefix =
+          res.fromCache && res.bundle.hydratedFromDb
+            ? `Cached (${formatCachedAgeLabel(res.bundle.fetchedAt)})`
+            : `Loaded (${elapsedSec}s)`;
+        statusBadge.textContent = `${statusPrefix}: ${doubledCnt} doubled · ${pendCnt} AE pending`;
         refreshHeadingSelectLabels('');
         scheduleBackgroundHeadingPreSync(1100);
       } else {
@@ -6300,6 +7022,7 @@
       loadingSplitSpecIds.clear();
       splitErrorsBySpecId.clear();
       dirtyHeadsBySpecId.clear();
+      deferredRevalSpecIds.clear();
       rowStatuses.clear();
       lastFailedItems = [];
       lastClickedIndex = null;
@@ -6538,7 +7261,9 @@
                 pbar.style.background = '#16a34a';
                 statusBadge.style.display = 'inline-block';
                 statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
-                statusBadge.textContent = `Switched to ${targetLabel} (cached)`;
+                statusBadge.textContent = currentBundle.hydratedFromDb
+                  ? `Switched to ${targetLabel} (cached ${formatCachedAgeLabel(currentBundle.fetchedAt)})`
+                  : `Switched to ${targetLabel} (cached)`;
                 refreshHeadingSelectLabels('');
                 scheduleBackgroundHeadingPreSync(900);
               } else {
@@ -6683,7 +7408,9 @@
             pbar.style.background = '#16a34a';
             statusBadge.style.display = 'inline-block';
             statusBadge.className = 'p3h-re-status-badge p3h-re-status-ok';
-            statusBadge.textContent = `Switched to ${targetLabel} (cached)`;
+            statusBadge.textContent = currentBundle.hydratedFromDb
+              ? `Switched to ${targetLabel} (cached ${formatCachedAgeLabel(currentBundle.fetchedAt)})`
+              : `Switched to ${targetLabel} (cached)`;
             refreshHeadingSelectLabels('');
             scheduleBackgroundHeadingPreSync(900);
           } else {
@@ -7979,6 +8706,7 @@
           syncDraftMapFromDetails(closingSid, tbeDetailsBySpecId.get(closingSid), '*');
         }
         restoreRowCommittedPreview(closingSid);
+        flushDeferredRevalForSpec(closingSid);
       }
       activeSplitSpecId = null;
       if (splitBackdropEl) splitBackdropEl.style.display = 'none';
@@ -8430,6 +9158,7 @@
         }
         inp.classList.remove('p3h-re-input-invalid');
         restoreRowCommittedPreview(sid);
+        flushDeferredRevalForSpec(sid);
         return;
       }
 
@@ -8444,6 +9173,7 @@
 
       if (committed !== null && Math.abs(parsed.value - committed) <= QTY_EPS) {
         restoreRowCommittedPreview(sid);
+        flushDeferredRevalForSpec(sid);
         return;
       }
 
@@ -8867,6 +9597,7 @@
         inp.classList.remove('p3h-re-input-invalid');
         restoreRowCommittedPreview(sid);
         inp.blur();
+        flushDeferredRevalForSpec(sid);
       }
     });
 
@@ -9267,7 +9998,24 @@
     applyVisibilityFilter();
     refreshHeadingSelectLabels('');
 
-    if (!currentBundle && !ctx.hasMeasurementFormOpen && items.length > 0) {
+    if (currentBundle) {
+      if (currentBundle.hydratedFromDb) {
+        const doubledCnt = Array.from(helperModelBySpecId.values()).filter((m) => m.isDoubledTbe).length;
+        const pendCnt = Array.from(helperModelBySpecId.values()).filter((m) => m.hasPendingAe).length;
+        statusBadge.style.display = 'inline-block';
+        statusBadge.className = `p3h-re-status-badge ${
+          Array.isArray(currentBundle.warnings) && currentBundle.warnings.length > 0
+            ? 'p3h-re-status-warn'
+            : 'p3h-re-status-ok'
+        }`;
+        statusBadge.textContent = `Cached (${formatCachedAgeLabel(
+          currentBundle.fetchedAt
+        )}): ${doubledCnt} doubled · ${pendCnt} AE pending`;
+      }
+      if (!ctx.hasMeasurementFormOpen) {
+        scheduleBackgroundHeadingPreSync(1100);
+      }
+    } else if (!ctx.hasMeasurementFormOpen && items.length > 0) {
       loadModalHelperData(false);
     } else if (!ctx.hasMeasurementFormOpen) {
       scheduleBackgroundHeadingPreSync(1100);
@@ -9276,6 +10024,9 @@
 
   async function loadReHelperFromToolbar(helperBtn, forceRefreshOverride) {
     if (uiState.isRunning || uiState.helperLoading) return;
+    if (!reCacheHydrated) {
+      await ensureReCacheHydrated(document);
+    }
     const ctxRes =
       extractor && typeof extractor.syncBridgeCall === 'function'
         ? extractor.syncBridgeCall('re:getContext', {})
@@ -9335,6 +10086,10 @@
       if (uiState.modalActive && !uiState.isRunning) closeReBatchModal(true);
       uiState.lastBtnSig = '';
       return;
+    }
+
+    if (!reCacheHydrated) {
+      ensureReCacheHydrated(document);
     }
 
     const tabRight = document.querySelector('#pt-slide-right ul#tabs li.pt-tab-right');
@@ -9440,14 +10195,18 @@
         ? 'Show DPR & MBook'
         : 'Hide DPR & MBook';
     }
+    const cachedAgePrefix =
+      hasBundle && cached.bundle.hydratedFromDb
+        ? `Cached ${formatCachedAgeLabel(cached.bundle.fetchedAt)} — `
+        : '';
     helperBtn.title =
       totalCount === 0
         ? 'No specification items in active RE heading'
         : !hasBundle
         ? 'Load DPR (Original Sanctioned) & e-MBook quantities as inline helpers for this heading'
         : uiState.inlineHelpersHidden
-        ? 'Helper chips hidden for original official page view — click to show DPR & e-MBook chips (Shift+click to refresh data)'
-        : 'Hide inline DPR & e-MBook helper chips to view original official page (Shift+click to refresh data)';
+        ? `${cachedAgePrefix}Helper chips hidden for original official page view — click to show DPR & e-MBook chips (Shift+click to refresh data)`
+        : `${cachedAgePrefix}Hide inline DPR & e-MBook helper chips to view original official page (Shift+click to refresh data)`;
 
     btn.textContent = totalCount > 0 ? `RE Helper (${totalCount})` : 'RE Helper';
     btn.disabled = totalCount === 0;
@@ -9551,9 +10310,16 @@
     parseMbookMutationResponse,
     parseApprovedDprSpecsHtml,
     buildReHelperRowModel,
+    diffReHelperRowModels,
+    isReRowPendingUiUpdate,
+    planReBackgroundPatch,
     formatModalMbookCellHtml,
     formatModalTbeCellHtml,
     fetchReHeadingHelperData,
+    serializeBundle,
+    deserializeBundle,
+    hydrateReHelperCacheFromDb,
+    formatCachedAgeLabel,
     upsertCachedHeadingSpecSnapshot,
     getCachedHeadingSpecSnapshot,
     applyOptimisticRePagePatch,

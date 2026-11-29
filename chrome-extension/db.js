@@ -14,14 +14,24 @@
   const EXTRACTOR_VERSION = 3;
 
   const DB_NAME = 'p3h_price_db';
-  const DB_VERSION = 4;
+  const DB_VERSION = 5;
   const ARCHIVE_RECONCILE_VERSION = 2;
   const STORE_ACTIVE = 'active_works';
   const STORE_ARCHIVED = 'archived_works';
   const STORE_SETTINGS = 'settings';
+  const STORE_RE_CACHE = 're_helper_cache';
+  const MAX_RE_CACHE_PROJECTS = 5;
   const MAX_PROGRESS_HISTORY = 200;
   const MAX_TEXT_LEN = 500;
   const BATCH_CHUNK_SIZE = 250;
+  const RE_BUNDLE_MAP_FIELDS = [
+    'devBySpecId',
+    'devBySlAndCode',
+    'dprQtyBySpecId',
+    'mbookTotalsBySpecId',
+    'mbookPendingBySpecId',
+    'mbookPendingEntriesBySpecId',
+  ];
 
   const RE_TERMINAL_BILL_STATUS =
     /submitted\s+to\s+em[il]+i|submitted\s+for\s+payment\s*\(\s*non[\s\-]*em[il]+i\s*\)/i;
@@ -984,6 +994,11 @@
         if (!db.objectStoreNames.contains(STORE_SETTINGS)) {
           db.createObjectStore(STORE_SETTINGS, { keyPath: 'key' });
         }
+        if (!db.objectStoreNames.contains(STORE_RE_CACHE)) {
+          const reStore = db.createObjectStore(STORE_RE_CACHE, { keyPath: 'cacheKey' });
+          reStore.createIndex('reEstId', 'reEstId', { unique: false });
+          reStore.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
+        }
       };
       req.onblocked = () => {
         dbPromise = null;
@@ -1686,10 +1701,186 @@
         ? [STORE_ACTIVE]
         : mode === 'archived'
         ? [STORE_ARCHIVED]
+        : db.objectStoreNames && db.objectStoreNames.contains(STORE_RE_CACHE)
+        ? [STORE_ACTIVE, STORE_ARCHIVED, STORE_RE_CACHE]
         : [STORE_ACTIVE, STORE_ARCHIVED];
     const tx = db.transaction(stores, 'readwrite');
     stores.forEach((s) => tx.objectStore(s).clear());
     await txDone(tx);
+  }
+
+  function serializeReHelperBundle(bundle) {
+    if (!bundle || typeof bundle !== 'object') return null;
+    const ctx = bundle.context && typeof bundle.context === 'object' ? bundle.context : {};
+    const snap =
+      bundle.specSnapshot && typeof bundle.specSnapshot === 'object' ? bundle.specSnapshot : null;
+    const reEstId = String(bundle.reEstId || ctx.reEstId || '').trim();
+    const headId = String(ctx.headId || (snap && snap.headId) || '').trim();
+    const cacheKey = String(
+      bundle.cacheKey || (reEstId && headId ? `${reEstId}|${headId}` : '')
+    ).trim();
+    const out = {
+      cacheKey,
+      reEstId,
+      fetchedAt: Number(bundle.fetchedAt) || Date.now(),
+      lastAccessedAt: Number(bundle.lastAccessedAt) || Date.now(),
+      context: { ...ctx },
+      hasDevSource: Boolean(bundle.hasDevSource),
+      hasMbookSource: Boolean(bundle.hasMbookSource),
+      pageTotals: bundle.pageTotals ? { ...bundle.pageTotals } : null,
+      dprTotals: bundle.dprTotals ? { ...bundle.dprTotals } : null,
+      specSnapshot: snap
+        ? {
+            ...snap,
+            items: Array.isArray(snap.items) ? snap.items.map((it) => ({ ...it })) : [],
+            pageTotals: snap.pageTotals
+              ? {
+                  ...snap.pageTotals,
+                  specHeadIds: Array.isArray(snap.pageTotals.specHeadIds)
+                    ? snap.pageTotals.specHeadIds.slice()
+                    : [],
+                }
+              : null,
+          }
+        : null,
+      warnings: Array.isArray(bundle.warnings) ? bundle.warnings.map((w) => String(w)) : [],
+    };
+    if (bundle.isExtraHead !== undefined) out.isExtraHead = Boolean(bundle.isExtraHead);
+    if (bundle.headOrderNo !== undefined) out.headOrderNo = String(bundle.headOrderNo || '');
+    for (let i = 0; i < RE_BUNDLE_MAP_FIELDS.length; i++) {
+      const f = RE_BUNDLE_MAP_FIELDS[i];
+      const val = bundle[f];
+      if (val instanceof Map) {
+        out[f] = Array.from(val.entries());
+      } else if (Array.isArray(val)) {
+        out[f] = val.slice();
+      } else if (val === null && f === 'mbookTotalsBySpecId') {
+        out[f] = null;
+      } else {
+        out[f] = f === 'mbookTotalsBySpecId' ? null : [];
+      }
+    }
+    return out;
+  }
+
+  function deserializeReHelperBundle(record) {
+    if (!record || typeof record !== 'object') return null;
+    const out = { ...record };
+    for (let i = 0; i < RE_BUNDLE_MAP_FIELDS.length; i++) {
+      const f = RE_BUNDLE_MAP_FIELDS[i];
+      const val = out[f];
+      if (val instanceof Map) {
+        out[f] = new Map(val);
+      } else if (Array.isArray(val)) {
+        out[f] = new Map(val);
+      } else if (val === null && f === 'mbookTotalsBySpecId') {
+        out[f] = null;
+      } else {
+        out[f] = new Map();
+      }
+    }
+    return out;
+  }
+
+  async function putReHelperBundle(bundleOrRecord, maxProjects) {
+    const serialized = serializeReHelperBundle(bundleOrRecord);
+    if (!serialized || !serialized.cacheKey || !serialized.reEstId) {
+      return { ok: false, error: 'Missing cacheKey or reEstId' };
+    }
+    const cap =
+      Number.isFinite(Number(maxProjects)) && Number(maxProjects) > 0
+        ? Math.floor(Number(maxProjects))
+        : MAX_RE_CACHE_PROJECTS;
+    serialized.lastAccessedAt = Date.now();
+
+    const db = await openDb();
+    const tx = db.transaction(STORE_RE_CACHE, 'readwrite');
+    const done = txDone(tx);
+    const store = tx.objectStore(STORE_RE_CACHE);
+    store.put(serialized);
+
+    const allRecords = (await reqToPromise(store.getAll())) || [];
+    const latestByProject = new Map();
+    for (let i = 0; i < allRecords.length; i++) {
+      const rec = allRecords[i];
+      if (!rec || !rec.reEstId) continue;
+      const pid = String(rec.reEstId);
+      const ts = Number(rec.lastAccessedAt) || Number(rec.fetchedAt) || 0;
+      const prev = latestByProject.get(pid);
+      if (prev === undefined || ts > prev) {
+        latestByProject.set(pid, ts);
+      }
+    }
+
+    const evictedProjects = [];
+    if (latestByProject.size > cap) {
+      const sortedProjects = Array.from(latestByProject.entries()).sort((a, b) => b[1] - a[1]);
+      const evictSet = new Set(sortedProjects.slice(cap).map((entry) => entry[0]));
+      for (let i = 0; i < allRecords.length; i++) {
+        const rec = allRecords[i];
+        if (rec && rec.reEstId && evictSet.has(String(rec.reEstId)) && rec.cacheKey) {
+          store.delete(rec.cacheKey);
+        }
+      }
+      evictSet.forEach((pid) => evictedProjects.push(pid));
+    }
+
+    await done;
+    return {
+      ok: true,
+      cacheKey: serialized.cacheKey,
+      reEstId: serialized.reEstId,
+      evictedProjects,
+    };
+  }
+
+  async function getReHelperBundles(reEstId) {
+    const id = String(reEstId || '').trim();
+    if (!id) return [];
+    const db = await openDb();
+    const tx = db.transaction(STORE_RE_CACHE, 'readwrite');
+    const done = txDone(tx);
+    const store = tx.objectStore(STORE_RE_CACHE);
+    const records = (await reqToPromise(store.index('reEstId').getAll(id))) || [];
+    if (records.length > 0) {
+      const now = Date.now();
+      for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        if (rec && rec.cacheKey) {
+          rec.lastAccessedAt = now;
+          store.put(rec);
+        }
+      }
+    }
+    await done;
+    return records;
+  }
+
+  async function getAllReHelperBundles() {
+    const db = await openDb();
+    const tx = db.transaction(STORE_RE_CACHE, 'readonly');
+    const records = (await reqToPromise(tx.objectStore(STORE_RE_CACHE).getAll())) || [];
+    return records;
+  }
+
+  async function clearReHelperCache(reEstId) {
+    const db = await openDb();
+    const id = reEstId === undefined || reEstId === null ? '' : String(reEstId).trim();
+    const tx = db.transaction(STORE_RE_CACHE, 'readwrite');
+    const done = txDone(tx);
+    const store = tx.objectStore(STORE_RE_CACHE);
+    if (!id) {
+      store.clear();
+    } else {
+      const records = (await reqToPromise(store.index('reEstId').getAll(id))) || [];
+      for (let i = 0; i < records.length; i++) {
+        if (records[i] && records[i].cacheKey) {
+          store.delete(records[i].cacheKey);
+        }
+      }
+    }
+    await done;
+    return { ok: true };
   }
 
   async function exportDatabasePayload(scope) {
@@ -1898,6 +2089,15 @@
           return callBgDb('putWorksBatch', cleanOpts ? [records, cleanOpts] : [records]);
         },
         clearWorks: (scope) => callBgDb('clearWorks', [scope]),
+        putReHelperBundle: (bundle, maxProjects) =>
+          callBgDb(
+            'putReHelperBundle',
+            maxProjects === undefined ? [bundle] : [bundle, maxProjects]
+          ),
+        getReHelperBundles: (reEstId) => callBgDb('getReHelperBundles', [reEstId]),
+        getAllReHelperBundles: () => callBgDb('getAllReHelperBundles', []),
+        clearReHelperCache: (reEstId) =>
+          callBgDb('clearReHelperCache', reEstId === undefined ? [] : [reEstId]),
         exportDatabasePayload: (scope) => callBgDb('exportDatabasePayload', [scope]),
         importDatabasePayload: (parsed) => callBgDb('importDatabasePayload', [parsed]),
       }
@@ -1919,6 +2119,10 @@
         reconcileArchiveStoresIfNeeded,
         putWorksBatch,
         clearWorks,
+        putReHelperBundle,
+        getReHelperBundles,
+        getAllReHelperBundles,
+        clearReHelperCache,
         exportDatabasePayload,
         importDatabasePayload,
       };
@@ -1932,6 +2136,10 @@
     STORE_ACTIVE,
     STORE_ARCHIVED,
     STORE_SETTINGS,
+    STORE_RE_CACHE,
+    MAX_RE_CACHE_PROJECTS,
+    serializeReHelperBundle,
+    deserializeReHelperBundle,
     isSafeKey,
     parseSafeNumber,
     escapeHtml,

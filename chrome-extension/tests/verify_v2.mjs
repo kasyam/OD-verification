@@ -8617,4 +8617,808 @@ const overlay = require('../overlay.js');
   }
 }
 
+// ---------------------------------------------------------------------------
+// 19. RE Helper Persistent LRU Cache (db.js, background.js, re-batch.js)
+// ---------------------------------------------------------------------------
+{
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const { fileURLToPath } = require('node:url');
+
+  // 19.1 serializeBundle / deserializeBundle round-trip & null mbookTotalsBySpecId preservation
+  {
+    const origBundle = {
+      cacheKey: '5001|901',
+      fetchedAt: 1732800000000,
+      hydratedFromDb: true,
+      context: { reEstId: '5001', headId: '901', activityId: 'ACT1', dprEstId: 'DPR1' },
+      hasDevSource: true,
+      hasMbookSource: true,
+      devBySpecId: new Map([['101', { headspecid: '101', dprQty: 10, reTbeQty: 2 }]]),
+      devBySlAndCode: new Map([['1|90.1', { headspecid: '101', dprQty: 10 }]]),
+      pageTotals: { ok: true, specHeadIds: ['901'], grandReTotal: 5000 },
+      dprTotals: { ok: true, grandDprTotal: 4500 },
+      dprQtyBySpecId: new Map([['101', 10]]),
+      mbookTotalsBySpecId: new Map([['101', 8]]),
+      mbookPendingBySpecId: new Map([['101', { pendingQty: 1.5, entryCount: 1 }]]),
+      mbookPendingEntriesBySpecId: new Map([['101', [{ entryHeadId: 'E1', qty: 1.5 }]]]),
+      specSnapshot: {
+        headId: '901',
+        headingName: 'Main Heading',
+        isExtraHead: false,
+        items: [{ headspecid: '101', slNo: '1', qty: 10 }],
+        pageTotals: { ok: true, specHeadIds: ['901'] },
+        cachedAt: 1732800000100,
+      },
+      warnings: ['sample warning'],
+    };
+
+    const jsonRoundTrip = JSON.parse(JSON.stringify(reBatch.serializeBundle(origBundle)));
+    assert.equal('hydratedFromDb' in jsonRoundTrip, false);
+    assert.equal(Array.isArray(jsonRoundTrip.devBySpecId), true);
+    assert.equal(Array.isArray(jsonRoundTrip.mbookPendingEntriesBySpecId), true);
+
+    const restored = reBatch.deserializeBundle(jsonRoundTrip);
+    assert.equal(restored.devBySpecId instanceof Map, true);
+    assert.equal(restored.devBySlAndCode instanceof Map, true);
+    assert.equal(restored.dprQtyBySpecId instanceof Map, true);
+    assert.equal(restored.mbookTotalsBySpecId instanceof Map, true);
+    assert.equal(restored.mbookPendingBySpecId instanceof Map, true);
+    assert.equal(restored.mbookPendingEntriesBySpecId instanceof Map, true);
+    assert.deepEqual(restored.devBySpecId.get('101'), { headspecid: '101', dprQty: 10, reTbeQty: 2 });
+    assert.equal(restored.mbookTotalsBySpecId.get('101'), 8);
+    assert.deepEqual(restored.mbookPendingEntriesBySpecId.get('101'), [{ entryHeadId: 'E1', qty: 1.5 }]);
+
+    // Null mbookTotalsBySpecId (e.g., Extra Item Heading where e-MBook totals failed) must stay null
+    const extraSerialized = JSON.parse(
+      JSON.stringify(
+        reBatch.serializeBundle({
+          ...origBundle,
+          cacheKey: '5001|902',
+          hasMbookSource: false,
+          mbookTotalsBySpecId: null,
+        })
+      )
+    );
+    const extraRestored = reBatch.deserializeBundle(extraSerialized);
+    assert.equal(extraRestored.mbookTotalsBySpecId, null);
+  }
+
+  // 19.2 formatCachedAgeLabel formatting
+  {
+    const now = 1732800000000;
+    assert.equal(reBatch.formatCachedAgeLabel(now - 20 * 1000, now), 'just now');
+    assert.equal(reBatch.formatCachedAgeLabel(now - 15 * 60 * 1000, now), '15m ago');
+    assert.equal(reBatch.formatCachedAgeLabel(now - 3 * 3600 * 1000, now), '3h ago');
+    assert.equal(reBatch.formatCachedAgeLabel(now - 2 * 86400 * 1000, now), '2d ago');
+  }
+
+  // 19.3 IndexedDB v5 upgrade + LRU eviction + RPC handlers + clearReHelperCache + clearWorks('all')
+  {
+    const storesMeta = new Map();
+    const storesData = new Map();
+    const createMockIdbV5 = () => {
+      const mkReq = (fn) => {
+        const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          try {
+            req.result = fn();
+            if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+          } catch (err) {
+            req.error = err;
+            if (typeof req.onerror === 'function') req.onerror({ target: req });
+          }
+        });
+        return req;
+      };
+      return {
+        open: (_name, version) => {
+          const req = {
+            result: null,
+            error: null,
+            onupgradeneeded: null,
+            onblocked: null,
+            onsuccess: null,
+            onerror: null,
+          };
+          const dbConn = {
+            objectStoreNames: { contains: (s) => storesData.has(s) },
+            createObjectStore: (s, opts) => {
+              storesMeta.set(s, { keyPath: opts.keyPath, indexes: new Set() });
+              storesData.set(s, new Map());
+              return {
+                indexNames: { contains: (idx) => storesMeta.get(s).indexes.has(idx) },
+                createIndex: (idx) => storesMeta.get(s).indexes.add(idx),
+                deleteIndex: (idx) => storesMeta.get(s).indexes.delete(idx),
+              };
+            },
+            onversionchange: null,
+            onclose: null,
+            close: () => {},
+            transaction: (storeNames) => {
+              const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+              const tx = { oncomplete: null, onerror: null, onabort: null };
+              let pending = 0;
+              let committed = false;
+              let commitTimer = null;
+              const checkCommit = () => {
+                if (committed || pending > 0) return;
+                if (commitTimer) clearTimeout(commitTimer);
+                commitTimer = setTimeout(() => {
+                  commitTimer = null;
+                  if (!committed && pending === 0) {
+                    committed = true;
+                    if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                  }
+                }, 0);
+              };
+              const runTxReq = (fn) => {
+                pending++;
+                const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  try {
+                    r.result = fn();
+                    pending--;
+                    if (typeof r.onsuccess === 'function') r.onsuccess({ target: r });
+                  } catch (err) {
+                    r.error = err;
+                    pending--;
+                    if (typeof r.onerror === 'function') r.onerror({ target: r });
+                  }
+                  checkCommit();
+                });
+                return r;
+              };
+              tx.objectStore = (name) => {
+                if (!storesData.has(name) || !names.includes(name)) {
+                  throw new Error('Unknown store: ' + name);
+                }
+                const map = storesData.get(name);
+                const keyPath = storesMeta.get(name).keyPath;
+                return {
+                  indexNames: { contains: (idx) => storesMeta.get(name).indexes.has(idx) },
+                  createIndex: (idx) => storesMeta.get(name).indexes.add(idx),
+                  deleteIndex: (idx) => storesMeta.get(name).indexes.delete(idx),
+                  get: (k) => runTxReq(() => map.get(String(k))),
+                  put: (val) =>
+                    runTxReq(() => {
+                      map.set(String(val[keyPath]), val);
+                      return val[keyPath];
+                    }),
+                  delete: (k) => runTxReq(() => map.delete(String(k))),
+                  clear: () => runTxReq(() => map.clear()),
+                  getAll: () => runTxReq(() => Array.from(map.values())),
+                  count: () => runTxReq(() => map.size),
+                  index: (idxName) => ({
+                    count: (val) => runTxReq(() => Array.from(map.values()).filter((r) => r[idxName] === val).length),
+                    getAll: (val) => runTxReq(() => Array.from(map.values()).filter((r) => r[idxName] === val)),
+                  }),
+                };
+              };
+              return tx;
+            },
+          };
+          queueMicrotask(() => {
+            req.result = dbConn;
+            if (typeof req.onupgradeneeded === 'function' && version === 5 && !storesData.has('re_helper_cache')) {
+              const upgradeTx = { objectStore: (n) => dbConn.transaction([n]).objectStore(n) };
+              req.transaction = upgradeTx;
+              req.onupgradeneeded({ target: req, oldVersion: 0 });
+            }
+            if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+          });
+          return req;
+        },
+      };
+    };
+
+    const extDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    let swListenerRe = null;
+    const swSandboxRe = {
+      console,
+      URL,
+      setTimeout,
+      clearTimeout,
+      indexedDB: createMockIdbV5(),
+      chrome: {
+        runtime: {
+          id: 'ext-p3h-test-id',
+          onMessage: { addListener: (fn) => { swListenerRe = fn; } },
+        },
+      },
+    };
+    swSandboxRe.self = swSandboxRe;
+    swSandboxRe.globalThis = swSandboxRe;
+    vm.createContext(swSandboxRe);
+    swSandboxRe.importScripts = (...files) => {
+      for (const f of files) {
+        vm.runInContext(fs.readFileSync(path.join(extDir, f), 'utf8'), swSandboxRe, { filename: f });
+      }
+    };
+    vm.runInContext(fs.readFileSync(path.join(extDir, 'background.js'), 'utf8'), swSandboxRe, {
+      filename: 'background.js',
+    });
+
+    const callRpc = (method, args = []) =>
+      new Promise((resolve) => {
+        swListenerRe(
+          { type: 'P3H_DB_RPC', method, args },
+          { id: 'ext-p3h-test-id', url: 'https://price3.kerala.gov.in/price3_pwd/index.pro' },
+          resolve
+        );
+      });
+
+    const initResp = await callRpc('init');
+    assert.equal(initResp.ok, true);
+    assert.equal(storesData.has('re_helper_cache'), true);
+    assert.equal(db.DB_VERSION, 5);
+    assert.equal(db.STORE_RE_CACHE, 're_helper_cache');
+    assert.equal(db.MAX_RE_CACHE_PROJECTS, 5);
+
+    const makeTestSerialized = (reEstId, headId, actId, fetchedAt) =>
+      JSON.parse(
+        JSON.stringify(
+          reBatch.serializeBundle({
+            cacheKey: `${reEstId}|${headId}`,
+            fetchedAt,
+            context: { reEstId, headId, activityId: actId, dprEstId: `DPR_${reEstId}` },
+            hasDevSource: true,
+            hasMbookSource: true,
+            devBySpecId: new Map([[`S_${headId}`, { headspecid: `S_${headId}`, dprQty: 5, reTbeQty: 1 }]]),
+            devBySlAndCode: new Map(),
+            pageTotals: { ok: true, specHeadIds: [headId], grandReTotal: 100 },
+            dprTotals: { ok: true, grandDprTotal: 90 },
+            dprQtyBySpecId: new Map([[`S_${headId}`, 5]]),
+            mbookTotalsBySpecId: new Map([[`S_${headId}`, 4]]),
+            mbookPendingBySpecId: new Map([[`S_${headId}`, { pendingQty: 1, entryCount: 1 }]]),
+            mbookPendingEntriesBySpecId: new Map([[`S_${headId}`, [{ entryHeadId: `E_${headId}`, qty: 1 }]]]),
+            specSnapshot: {
+              headId,
+              headingName: `Heading ${headId}`,
+              isExtraHead: false,
+              items: [{ headspecid: `S_${headId}`, slNo: '1', qty: 5 }],
+              pageTotals: { ok: true, specHeadIds: [headId] },
+              cachedAt: fetchedAt,
+            },
+            warnings: [],
+          })
+        )
+      );
+
+    // Insert 5 projects (P1..P5, with P1 having 2 headings); sleep 2ms between puts so timestamps strictly increase
+    const tick = () => new Promise((r) => setTimeout(r, 3));
+    await callRpc('putReHelperBundle', [makeTestSerialized('P1', 'H1', 'A1', 1000)]);
+    await tick();
+    await callRpc('putReHelperBundle', [makeTestSerialized('P1', 'H2', 'A1', 1010)]);
+    await tick();
+    await callRpc('putReHelperBundle', [makeTestSerialized('P2', 'H1', 'A2', 2000)]);
+    await tick();
+    await callRpc('putReHelperBundle', [makeTestSerialized('P3', 'H1', 'A3', 3000)]);
+    await tick();
+    await callRpc('putReHelperBundle', [makeTestSerialized('P4', 'H1', 'A4', 4000)]);
+    await tick();
+    await callRpc('putReHelperBundle', [makeTestSerialized('P5', 'H1', 'A5', 5000)]);
+    await tick();
+
+    // Touch P1 via getReHelperBundles so P1 becomes most-recently-used and P2 becomes LRU
+    const p1Fetch = await callRpc('getReHelperBundles', ['P1']);
+    assert.equal(p1Fetch.ok, true);
+    assert.equal(p1Fetch.result.length, 2);
+    await tick();
+
+    // Insert P6 -> should evict P2 (oldest untouched), keeping P1, P3, P4, P5, P6
+    const p6Put = await callRpc('putReHelperBundle', [makeTestSerialized('P6', 'H1', 'A6', 6000)]);
+    assert.equal(p6Put.ok, true);
+    assert.deepEqual(Array.from(p6Put.result.evictedProjects), ['P2']);
+
+    const allStoredResp = await callRpc('getAllReHelperBundles');
+    assert.equal(allStoredResp.ok, true);
+    const storedProjectIds = new Set(allStoredResp.result.map((r) => r.reEstId));
+    assert.equal(storedProjectIds.has('P1'), true, '19.3 touched P1 should survive LRU eviction');
+    assert.equal(storedProjectIds.has('P2'), false, '19.3 untouched P2 should be evicted');
+    assert.equal(storedProjectIds.has('P6'), true, '19.3 newest P6 should be stored');
+    assert.equal(allStoredResp.result.filter((r) => r.reEstId === 'P1').length, 2);
+
+    // 19.4 Hydrate into fresh in-memory cache and verify Maps, snapshots, DPR totals, and activity pending Maps
+    const freshCache = {
+      byHeadingKey: new Map([
+        ['P4|H1', { cacheKey: 'P4|H1', fetchedAt: 9999999999999, hydratedFromDb: false, devBySpecId: new Map() }],
+      ]),
+      specByHeadingKey: new Map(),
+      pendingAeByActivityId: new Map(),
+      pendingEntriesAeByActivityId: new Map(),
+      dprTotalsByDprEstId: new Map(),
+    };
+    const hydRes = await reBatch.hydrateReHelperCacheFromDb({
+      cache: freshCache,
+      dbApi: {
+        getAllReHelperBundles: async () => (await callRpc('getAllReHelperBundles')).result,
+        getReHelperBundles: async (id) => (await callRpc('getReHelperBundles', [id])).result,
+      },
+      reEstId: 'P1',
+    });
+    assert.equal(hydRes.ok, true);
+    assert.equal(hydRes.hydratedCount, 5);
+    assert.equal(freshCache.byHeadingKey.get('P4|H1').hydratedFromDb, false, '19.4 fresher in-memory bundle preserved');
+    assert.equal(freshCache.byHeadingKey.get('P1|H1').hydratedFromDb, true);
+    assert.equal(freshCache.byHeadingKey.get('P1|H1').devBySpecId instanceof Map, true);
+    assert.equal(freshCache.specByHeadingKey.get('P1|H2').headingName, 'Heading H2');
+    assert.equal(freshCache.dprTotalsByDprEstId.get('DPR_P1').grandDprTotal, 90);
+    // Activity A1 had H1 (1000) and H2 (1010) -> pendingAeByActivityId should pick newest (H2)
+    assert.equal(freshCache.pendingAeByActivityId.get('A1').has('S_H2'), true);
+    assert.deepEqual(freshCache.pendingEntriesAeByActivityId.get('A1').get('S_H2'), [
+      { entryHeadId: 'E_H2', qty: 1 },
+    ]);
+
+    // 19.5 clearReHelperCache(reEstId) clears only target project, clearWorks('all') clears everything
+    await callRpc('clearReHelperCache', ['P3']);
+    const afterSingleClear = (await callRpc('getAllReHelperBundles')).result;
+    assert.equal(afterSingleClear.some((r) => r.reEstId === 'P3'), false);
+    assert.equal(afterSingleClear.some((r) => r.reEstId === 'P1'), true);
+
+    await callRpc('clearWorks', ['all']);
+    const afterClearAll = (await callRpc('getAllReHelperBundles')).result;
+    assert.equal(afterClearAll.length, 0);
+  }
+}
+
+// 20. RE Helper Background Revalidation & Surgical Patching Tests
+{
+  const makeModel = (overrides = {}) => ({
+    headspecid: 's1',
+    dprQty: 10,
+    origAmount: 1000,
+    reExecutedQty: 4,
+    reTbeQty: 6,
+    reTotalQty: 10,
+    mbookAcceptedQty: 4,
+    mbookPendingQty: 1,
+    mbookPendingCount: 1,
+    mbookTotalQty: 5,
+    hasDevSource: true,
+    hasMbookSource: true,
+    isExtraItem: false,
+    isDoubledTbe: false,
+    hasPendingAe: true,
+    hasUnsyncedMbook: false,
+    isFullyExecutedInMbook: false,
+    hasTbe: true,
+    hasMbook: true,
+    deviation: { kind: 'same', deltaQty: 0, pct: 0 },
+    dprBalanceQty: 6,
+    ...overrides,
+  });
+
+  // 20.1 diffReHelperRowModels
+  {
+    const base = makeModel();
+    const sameDiff = reBatch.diffReHelperRowModels(base, makeModel());
+    assert.equal(sameDiff.anyChanged, false);
+    assert.equal(sameDiff.dprChanged, false);
+    assert.equal(sameDiff.mbookChanged, false);
+    assert.equal(sameDiff.execChanged, false);
+    assert.equal(sameDiff.tbeChanged, false);
+    assert.equal(sameDiff.tbeMetaChanged, false);
+    assert.equal(sameDiff.balChanged, false);
+    assert.equal(sameDiff.devChanged, false);
+
+    // Float jitter < 0.0005 (QTY_EPS) should not trigger changes
+    const epsDiff = reBatch.diffReHelperRowModels(
+      base,
+      makeModel({
+        dprQty: 10.0002,
+        mbookAcceptedQty: 4.0002,
+        mbookPendingQty: 1.0002,
+        reExecutedQty: 4.0002,
+        reTbeQty: 6.0002,
+        dprBalanceQty: 6.0002,
+      })
+    );
+    assert.equal(epsDiff.anyChanged, false);
+
+    // Individual field changes
+    const dprDiff = reBatch.diffReHelperRowModels(base, makeModel({ dprQty: 12 }));
+    assert.equal(dprDiff.anyChanged, true);
+    assert.equal(dprDiff.dprChanged, true);
+    assert.equal(dprDiff.execChanged, false);
+
+    const mbAccDiff = reBatch.diffReHelperRowModels(base, makeModel({ mbookAcceptedQty: 6 }));
+    assert.equal(mbAccDiff.anyChanged, true);
+    assert.equal(mbAccDiff.mbookChanged, true);
+
+    const mbPendDiff = reBatch.diffReHelperRowModels(base, makeModel({ mbookPendingQty: 2.5 }));
+    assert.equal(mbPendDiff.anyChanged, true);
+    assert.equal(mbPendDiff.mbookChanged, true);
+
+    const pendAeDiff = reBatch.diffReHelperRowModels(base, makeModel({ hasPendingAe: false }));
+    assert.equal(pendAeDiff.anyChanged, true);
+    assert.equal(pendAeDiff.mbookChanged, true);
+
+    const unsyncDiff = reBatch.diffReHelperRowModels(base, makeModel({ hasUnsyncedMbook: true }));
+    assert.equal(unsyncDiff.anyChanged, true);
+    assert.equal(unsyncDiff.mbookChanged, true);
+
+    const execDiff = reBatch.diffReHelperRowModels(base, makeModel({ reExecutedQty: 5 }));
+    assert.equal(execDiff.anyChanged, true);
+    assert.equal(execDiff.execChanged, true);
+
+    const tbeDiff = reBatch.diffReHelperRowModels(base, makeModel({ reTbeQty: 8 }));
+    assert.equal(tbeDiff.anyChanged, true);
+    assert.equal(tbeDiff.tbeChanged, true);
+
+    const doubledDiff = reBatch.diffReHelperRowModels(base, makeModel({ isDoubledTbe: true }));
+    assert.equal(doubledDiff.anyChanged, true);
+    assert.equal(doubledDiff.tbeMetaChanged, true);
+
+    const balDiff = reBatch.diffReHelperRowModels(base, makeModel({ dprBalanceQty: 3 }));
+    assert.equal(balDiff.anyChanged, true);
+    assert.equal(balDiff.balChanged, true);
+
+    const devDiff = reBatch.diffReHelperRowModels(
+      base,
+      makeModel({ deviation: { kind: 'high', label: '+20.0%', deltaQty: 2 } })
+    );
+    assert.equal(devDiff.anyChanged, true);
+    assert.equal(devDiff.devChanged, true);
+
+    // Missing sides
+    assert.equal(reBatch.diffReHelperRowModels(null, null).anyChanged, false);
+    assert.equal(reBatch.diffReHelperRowModels(null, base).anyChanged, true);
+    assert.equal(reBatch.diffReHelperRowModels(base, null).anyChanged, true);
+  }
+
+  // 20.2 isReRowPendingUiUpdate
+  {
+    const cleanRow = {
+      isSaving: false,
+      isFocused: false,
+      isInvalid: false,
+      inputValue: '10',
+      committedTbeQty: 10,
+      isSplitActive: false,
+      hasUnsavedSplitDrafts: false,
+      rowStatus: 'checked',
+    };
+    assert.equal(reBatch.isReRowPendingUiUpdate(cleanRow), false);
+
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, isSaving: true }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, isFocused: true }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, isInvalid: true }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, isSplitActive: true }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, hasUnsavedSplitDrafts: true }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, rowStatus: 'active' }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, rowStatus: 'error' }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, inputValue: '12.5' }), true);
+    assert.equal(reBatch.isReRowPendingUiUpdate({ ...cleanRow, inputValue: '' }), true);
+  }
+
+  // 20.3 planReBackgroundPatch
+  {
+    const prevModelBySpecId = new Map([
+      ['s1', makeModel({ headspecid: 's1', dprQty: 10, mbookAcceptedQty: 4 })],
+      ['s2', makeModel({ headspecid: 's2', dprQty: 20, mbookAcceptedQty: 5 })],
+      ['s3', makeModel({ headspecid: 's3', dprQty: 30, mbookAcceptedQty: 6 })],
+    ]);
+    const nextModelBySpecId = new Map([
+      ['s1', makeModel({ headspecid: 's1', dprQty: 10, mbookAcceptedQty: 4 })],
+      ['s2', makeModel({ headspecid: 's2', dprQty: 22, mbookAcceptedQty: 8 })],
+      ['s3', makeModel({ headspecid: 's3', dprQty: 35, mbookAcceptedQty: 9 })],
+    ]);
+    const uiBySpecId = {
+      s1: {
+        isSaving: false,
+        isFocused: false,
+        isInvalid: false,
+        inputValue: '6',
+        committedTbeQty: 6,
+        isSplitActive: false,
+        hasUnsavedSplitDrafts: false,
+        rowStatus: 'checked',
+      },
+      s2: {
+        isSaving: false,
+        isFocused: false,
+        isInvalid: false,
+        inputValue: '6',
+        committedTbeQty: 6,
+        isSplitActive: false,
+        hasUnsavedSplitDrafts: false,
+        rowStatus: 'checked',
+      },
+      s3: {
+        isSaving: false,
+        isFocused: true,
+        isInvalid: false,
+        inputValue: '7.5',
+        committedTbeQty: 6,
+        isSplitActive: false,
+        hasUnsavedSplitDrafts: false,
+        rowStatus: 'checked',
+      },
+    };
+    const plan = reBatch.planReBackgroundPatch(
+      [{ headspecid: 's1' }, { headspecid: 's2' }, { headspecid: 's3' }],
+      prevModelBySpecId,
+      nextModelBySpecId,
+      (sid) => uiBySpecId[sid]
+    );
+    assert.deepEqual(plan.unchangedSpecIds, ['s1']);
+    assert.deepEqual(plan.skippedPendingSpecIds, ['s3']);
+    assert.equal(plan.patchedRows.length, 1);
+    assert.equal(plan.patchedRows[0].headspecid, 's2');
+    assert.equal(plan.patchedRows[0].diff.anyChanged, true);
+    assert.equal(plan.patchedRows[0].diff.dprChanged, true);
+    assert.equal(plan.patchedRows[0].diff.mbookChanged, true);
+  }
+
+  // 20.4 fetchReHeadingHelperData background revalidation
+  {
+    const make20Doc = () =>
+      parseMiniHtml(`
+        <div>
+          <ul id="pt-side-menu-full">
+            <li>
+              <span>work</span>
+              <ul>
+                <li>
+                  <span>Electrical Work[PWD/BLDG/EST/93382/2021_17_1_1]</span>
+                  <ul>
+                    <li><a onclick="call_basicestimation('tok','8001')">DPR</a></li>
+                    <li><a onclick="callembook('7001')">eMbook</a></li>
+                    <li><a onclick="callre('6001')">Revised Estimate</a></li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+          </ul>
+          <div id="pt-heading">
+            <h6 class="heading">[ PWD/BLDG/EST/93382/2021_17_1_1/RE 1 ] Reval Work</h6>
+          </div>
+          <div id="pt-parent">
+            <input type="hidden" id="estEditId" value="5001">
+            <div class="pt-left-est">
+              <div class="pt-number-scroll">
+                <a onclick="re_change_heading('1001')" class="active">
+                  <input type="hidden" id="headorderNo1001" value="1">
+                  <b class="num">1</b><span class="text">Heading One</span>
+                </a>
+                <a onclick="re_change_heading('1002')">
+                  <input type="hidden" id="headorderNo1002" value="2">
+                  <b class="num">2</b><span class="text">Heading Two</span>
+                </a>
+              </div>
+            </div>
+            <div id="pt-slide-right">
+              <ul id="tabs">
+                <li class="pt-tab-right"><a id="updateMeasurementsMbook" onclick="updateREMbookMeasurements('9001')">Sync</a></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      `);
+
+    const makeSpecHtml = (sid, sl, desc) => `
+      <div>
+        <table id="pt-specifications">
+          <tbody>
+            <tr id="td-${sid}" class="pt-sp-top specSelect specSelect${sid}">
+              <td class="text-center" onclick="re_to_be_executed(${sid});">${sl}</td>
+              <td colspan="2" onclick="re_to_be_executed(${sid});"><span class="sp-version">90.1</span></td>
+              <td></td>
+            </tr>
+            <tr class="pt-sp-middle specSelect specSelect${sid}">
+              <td rowspan="2"></td>
+              <td colspan="3"><p class="sp-content">${desc}</p><div class="pt-wz"></div></td>
+            </tr>
+            <tr class="pt-sp-bottom specSelect specSelect${sid}">
+              <td><span>10.0</span> <span>metre</span></td>
+              <td><span>@ 100.00</span></td>
+              <td><span class="amount-single">₹1000.00</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const dprListHtml = `
+      <table id="pt-specifications2">
+        <tbody>
+          <tr class="pt-sp-top" id="tr-1001">
+            <td>1</td><td>Heading One</td>
+            <td>₹1000.00<input type="hidden" id="headtotal1" name="headtotal" class="headtotal" value="1000.00"></td>
+            <td>₹1000.00</td>
+          </tr>
+        </tbody>
+      </table>
+    `;
+
+    const cache = {
+      byHeadingKey: new Map([
+        [
+          '9001|1001',
+          {
+            cacheKey: '9001|1001',
+            fetchedAt: 1000,
+            hydratedFromDb: true,
+            context: { reEstId: '9001', headId: '1001', activityId: '7001', dprEstId: '8001' },
+            devBySpecId: new Map(),
+            devBySlAndCode: new Map(),
+            mbookTotalsBySpecId: new Map(),
+            mbookPendingBySpecId: new Map(),
+          },
+        ],
+      ]),
+      specByHeadingKey: new Map([
+        [
+          '9001|1001',
+          {
+            headId: '1001',
+            headingName: 'Heading One',
+            items: [{ headspecid: '501', slNo: '1', qty: 10 }],
+            cachedAt: 1000,
+          },
+        ],
+        [
+          '9001|1002',
+          {
+            headId: '1002',
+            headingName: 'Heading Two',
+            items: [{ headspecid: '502', slNo: '1', qty: 20 }],
+            cachedAt: 1000,
+          },
+        ],
+      ]),
+      pendingAeByActivityId: new Map([['7001', new Map([['501', { pendingQty: 1, entryCount: 1 }]])]]),
+      pendingEntriesAeByActivityId: new Map([['7001', new Map()]]),
+      dprTotalsByDprEstId: new Map([['8001', { ok: true, grandDprTotal: 500 }]]),
+      sessionFreshDprEstIds: new Set(),
+      sessionFreshActivityIds: new Set(),
+    };
+
+    const calls = [];
+    const postForm = async (ep, params) => {
+      calls.push({ ep, params });
+      if (ep === 'change_re_heading.pro') {
+        return params.estHeadid === '1002' ? makeSpecHtml('502', '1', 'Item H2') : makeSpecHtml('501', '1', 'Item H1');
+      }
+      if (ep === 're_deviation_statement.pro') return '<table id="pt-specifications"></table>';
+      if (ep === 'showApprovedHeadingList.pro') return dprListHtml;
+      if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+      if (ep === 'mbook_pending_ae.pro') return '<table id="pt-specifications"></table>';
+      if (ep === 'revised_estimation.pro') return '<input type="hidden" id="estEditId" value="5001">';
+      return '<div>ok</div>';
+    };
+
+    const res1 = await reBatch.fetchReHeadingHelperData({
+      doc: make20Doc(),
+      bridgeCtx: { gestId: '9001', curHeadId: '1001', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      contextOverride: { headId: '1001', headOrderNo: '1', headingName: 'Heading One' },
+      forceRefresh: true,
+      prefetchSpecHtml: true,
+      reuseSessionSharedCaches: true,
+      cache,
+      postForm,
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.fromCache, false);
+    assert.equal(res1.bundle.hydratedFromDb, false);
+    const eps1 = calls.map((c) => c.ep);
+    assert.equal(eps1.includes('change_re_heading.pro'), true);
+    assert.equal(eps1.includes('re_deviation_statement.pro'), true);
+    assert.equal(eps1.includes('showApprovedHeadingList.pro'), true);
+    assert.equal(eps1.includes('embookAE_pending_head.pro'), true);
+    assert.equal(eps1.includes('mbook_pending_ae.pro'), true);
+    assert.equal(cache.sessionFreshDprEstIds.has('8001'), true);
+    assert.equal(cache.sessionFreshActivityIds.has('7001'), true);
+
+    // H2 with same dprEstId & activityId reuses sessionFresh* shared caches
+    calls.length = 0;
+    const res2 = await reBatch.fetchReHeadingHelperData({
+      doc: make20Doc(),
+      bridgeCtx: { gestId: '9001', curHeadId: '1001', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      contextOverride: { headId: '1002', headOrderNo: '2', headingName: 'Heading Two' },
+      restoreCtx: { reEstId: '9001', headId: '1001', headOrderNo: '1', selTab: 'AH', selItem: '' },
+      forceRefresh: true,
+      prefetchSpecHtml: true,
+      reuseSessionSharedCaches: true,
+      cache,
+      postForm,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.fromCache, false);
+    const eps2 = calls.map((c) => c.ep);
+    assert.equal(eps2.includes('change_re_heading.pro'), true);
+    assert.equal(eps2.includes('re_deviation_statement.pro'), true);
+    assert.equal(eps2.includes('embookAE_pending_head.pro'), true);
+    assert.equal(eps2.includes('showApprovedHeadingList.pro'), false);
+    assert.equal(eps2.includes('mbook_pending_ae.pro'), false);
+  }
+
+  // 20.5 renderInlineReHelpers content-diffed DOM stability
+  {
+    const doc = parseMiniHtml(`
+      <div>
+        <table id="pt-specifications">
+          <tbody>
+            <tr id="td-101" class="pt-sp-top specSelect specSelect101">
+              <td class="text-center" onclick="re_to_be_executed(101);">1</td>
+              <td colspan="2" onclick="re_to_be_executed(101);"><span class="sp-version">1.1</span></td>
+              <td></td>
+            </tr>
+            <tr class="pt-sp-middle specSelect specSelect101">
+              <td rowspan="2"></td>
+              <td colspan="3"><p class="sp-content">Item 101</p><div class="pt-wz"></div></td>
+            </tr>
+            <tr class="pt-sp-bottom specSelect specSelect101">
+              <td><span>10.0</span> <span>each</span></td>
+              <td><span>@ 50.00</span></td>
+              <td><span class="amount-single">₹500.00</span></td>
+            </tr>
+            <tr id="td-102" class="pt-sp-top specSelect specSelect102">
+              <td class="text-center" onclick="re_to_be_executed(102);">2</td>
+              <td colspan="2" onclick="re_to_be_executed(102);"><span class="sp-version">1.2</span></td>
+              <td></td>
+            </tr>
+            <tr class="pt-sp-middle specSelect specSelect102">
+              <td rowspan="2"></td>
+              <td colspan="3"><p class="sp-content">Item 102</p><div class="pt-wz"></div></td>
+            </tr>
+            <tr class="pt-sp-bottom specSelect specSelect102">
+              <td><span>20.0</span> <span>each</span></td>
+              <td><span>@ 50.00</span></td>
+              <td><span class="amount-single">₹1000.00</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    `);
+
+    const makeBundle = (fetchedAt, pend102) => ({
+      fetchedAt,
+      hasDevSource: true,
+      hasMbookSource: true,
+      devBySpecId: new Map([
+        ['101', { headspecid: '101', dprQty: 10, reExecutedQty: 4, reTbeQty: 6, reTotalQty: 10 }],
+        ['102', { headspecid: '102', dprQty: 20, reExecutedQty: 5, reTbeQty: 15, reTotalQty: 20 }],
+      ]),
+      devBySlAndCode: new Map(),
+      dprQtyBySpecId: new Map(),
+      mbookTotalsBySpecId: new Map([
+        ['101', 4],
+        ['102', 5 + pend102],
+      ]),
+      mbookPendingBySpecId: new Map([
+        ['101', { pendingQty: 0, entryCount: 0 }],
+        ['102', { pendingQty: pend102, entryCount: pend102 > 0 ? 1 : 0 }],
+      ]),
+    });
+
+    const firstCount = reBatch.renderInlineReHelpers(doc, makeBundle(1000, 0));
+    assert.equal(firstCount, 2);
+
+    const boxes = doc.querySelectorAll('.p3h-re-item-helper');
+    assert.equal(boxes.length, 2);
+    const origInnerHtmlDesc = Object.getOwnPropertyDescriptor(MiniElement.prototype, 'innerHTML');
+    const writeCounts = [0, 0];
+    boxes.forEach((box, idx) => {
+      Object.defineProperty(box, 'innerHTML', {
+        configurable: true,
+        get() {
+          return origInnerHtmlDesc.get.call(box);
+        },
+        set(val) {
+          writeCounts[idx]++;
+          origInnerHtmlDesc.set.call(box, val);
+        },
+      });
+    });
+
+    const secondCount = reBatch.renderInlineReHelpers(doc, makeBundle(2000, 3));
+    assert.equal(secondCount, 2);
+    assert.equal(writeCounts[0], 0, '20.5 unchanged item 101 innerHTML setter must not be called');
+    assert.equal(writeCounts[1], 1, '20.5 changed item 102 innerHTML setter must be called once');
+  }
+}
+
 console.log('ALL_P3H_V2_UNIT_TESTS_PASSED');

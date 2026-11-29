@@ -105,6 +105,10 @@ importScripts('db.js', 'extractor.js');
       return res;
     },
     clearWorks: (args) => db.clearWorks(args[0]),
+    putReHelperBundle: (args) => db.putReHelperBundle(args[0], args[1]),
+    getReHelperBundles: (args) => db.getReHelperBundles(args[0]),
+    getAllReHelperBundles: () => db.getAllReHelperBundles(),
+    clearReHelperCache: (args) => db.clearReHelperCache(args[0]),
     exportDatabasePayload: (args) => db.exportDatabasePayload(args[0]),
     importDatabasePayload: (args) =>
       db.importDatabasePayload(args[0], extractor.analyzeWorkRecord),

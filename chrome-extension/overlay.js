@@ -2638,6 +2638,9 @@
       }
       closeDrawer();
       await db.clearWorks('all');
+      if (typeof db.clearReHelperCache === 'function') {
+        await db.clearReHelperCache();
+      }
       state.worksByFileId = Object.create(null);
       state.dbCounts = await db.getCounts();
       if (register && typeof register.clearExcludedKeys === 'function') {
