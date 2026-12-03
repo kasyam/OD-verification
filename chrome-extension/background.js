@@ -6,12 +6,12 @@
  */
 'use strict';
 
-importScripts('db.js', 'extractor.js');
+importScripts('shared.js', 'work-analyzer.js', 'db.js');
 
 (function () {
   const P3H = self.__P3H__ || {};
   const db = P3H.db;
-  const extractor = P3H.extractor;
+  const analyzer = P3H.workAnalyzer || P3H.extractor;
   const ALLOWED_ORIGIN = 'https://price3.kerala.gov.in';
   const ALLOWED_PATH_PREFIX = '/price3_pwd/';
 
@@ -55,7 +55,7 @@ importScripts('db.js', 'extractor.js');
       };
     },
     getWorksByScope: (args) => db.getWorksByScope(args[0], args[1]),
-    putWork: (args) => db.putWork(args[0], args[1], extractor.analyzeWorkRecord),
+    putWork: (args) => db.putWork(args[0], args[1], analyzer.analyzeWorkRecord),
     updateWorkUserData: (args) => {
       if (!args[1] || typeof args[1] !== 'object' || Array.isArray(args[1])) {
         throw new Error('Invalid updateWorkUserData patch payload');
@@ -64,9 +64,9 @@ importScripts('db.js', 'extractor.js');
         args[2] && typeof args[2] === 'object'
           ? {
               reevaluateStore: Boolean(args[2].reevaluateStore),
-              analyzeFn: extractor.analyzeWorkRecord,
+              analyzeFn: analyzer.analyzeWorkRecord,
             }
-          : { analyzeFn: extractor.analyzeWorkRecord };
+          : { analyzeFn: analyzer.analyzeWorkRecord };
       return db.updateWorkUserData(args[0], args[1], opts);
     },
     patchWorkUserTracking: (args) => {
@@ -74,26 +74,26 @@ importScripts('db.js', 'extractor.js');
         args[3] && typeof args[3] === 'object'
           ? {
               reevaluateStore: Boolean(args[3].reevaluateStore),
-              analyzeFn: extractor.analyzeWorkRecord,
+              analyzeFn: analyzer.analyzeWorkRecord,
             }
-          : { analyzeFn: extractor.analyzeWorkRecord };
+          : { analyzeFn: analyzer.analyzeWorkRecord };
       return db.patchWorkUserTracking(args[0], args[1], args[2], opts);
     },
     setWorkManualArchive: (args) =>
-      db.setWorkManualArchive(args[0], args[1], extractor.analyzeWorkRecord),
+      db.setWorkManualArchive(args[0], args[1], analyzer.analyzeWorkRecord),
     setActivityManualArchive: (args) =>
-      db.setActivityManualArchive(args[0], args[1], args[2], extractor.analyzeWorkRecord),
+      db.setActivityManualArchive(args[0], args[1], args[2], analyzer.analyzeWorkRecord),
     addProgressHistoryEntry: (args) => db.addProgressHistoryEntry(args[0], args[1], args[2]),
     deleteProgressHistoryEntry: (args) =>
       db.deleteProgressHistoryEntry(args[0], args[1], args[2]),
     reconcileArchiveStoresIfNeeded: () =>
-      db.reconcileArchiveStoresIfNeeded(extractor.analyzeWorkRecord),
+      db.reconcileArchiveStoresIfNeeded(analyzer.analyzeWorkRecord),
     putWorksBatch: async (args) => {
       const opts =
         args[1] && typeof args[1] === 'object' && args[1].returnRecords
           ? { returnRecords: true }
           : undefined;
-      const res = await db.putWorksBatch(args[0], extractor.analyzeWorkRecord, opts);
+      const res = await db.putWorksBatch(args[0], analyzer.analyzeWorkRecord, opts);
       if (opts && opts.returnRecords) {
         return {
           inserted: res ? res.inserted : 0,
@@ -109,9 +109,13 @@ importScripts('db.js', 'extractor.js');
     getReHelperBundles: (args) => db.getReHelperBundles(args[0]),
     getAllReHelperBundles: () => db.getAllReHelperBundles(),
     clearReHelperCache: (args) => db.clearReHelperCache(args[0]),
+    getCatalogCache: (args) => db.getCatalogCache(args[0]),
+    putCatalogCache: (args) => db.putCatalogCache(args[0], args[1]),
+    deleteCatalogCache: (args) => db.deleteCatalogCache(args[0]),
+    clearCatalogCache: (args) => db.clearCatalogCache(args[0]),
     exportDatabasePayload: (args) => db.exportDatabasePayload(args[0]),
     importDatabasePayload: (args) =>
-      db.importDatabasePayload(args[0], extractor.analyzeWorkRecord),
+      db.importDatabasePayload(args[0], analyzer.analyzeWorkRecord),
   });
 
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {

@@ -52,15 +52,15 @@ flowchart LR
         DT["Portal jQuery DataTables & GTOKEN / CURHEADID"]
     end
 
-    subgraph ISOLATED["ISOLATED Content Scripts"]
-        UI["overlay.js / register.js / re-batch.js"]
-        EXT["extractor.js"]
-        DBClient["db.js (RPC Client)"]
+    subgraph ISOLATED["ISOLATED Content Scripts (Eager + On-Demand)"]
+        UI["overlay.js (Eager) -> lazy import() register.js / re-batch.js"]
+        EXT["extractor.js + work-analyzer.js"]
+        DBClient["db-client.js (Thin RPC Client) + shared.js"]
     end
 
     subgraph SW["MV3 Service Worker (background.js)"]
-        RPC["Allowlisted RPC_HANDLERS"]
-        IDB[("IndexedDB: p3h_price_db (v5)")]
+        RPC["Allowlisted RPC_HANDLERS + work-analyzer.js"]
+        IDB[("IndexedDB: p3h_price_db (v5) via db.js")]
     end
 
     MAIN <-- "CustomEvents (JSON payloads)\np3h:bridge:req / p3h:bridge:res\np3h:dt:draw / p3h:re:refreshed" --> UI
@@ -90,15 +90,20 @@ flowchart LR
     ├── manifest.json                # MV3 manifest (v2.5.0, MAIN + ISOLATED content scripts)
     ├── background.js                # Service worker hosting allowlisted P3H_DB_RPC handlers
     ├── page-bridge.js               # Zero-global MAIN-world bridge for DataTables, GTOKEN, RE refresh
-    ├── db.js                        # Dual-mode IndexedDB layer & RPC client + shared pure helpers
-    ├── extractor.js                 # Portal HTML/JSON parsers, CSRF token queue & financial/schedule analyzers
-    ├── register.js                  # Project Register modal, filters, CSV export & Print/PDF report builder
-    ├── re-batch.js                  # RE Helper modal, inline DPR/MBook chips, TBE & Draft e-MBook editor
+    ├── shared.js                    # Pure shared utilities (escapeHtml, csvEscape, cleanSingleLine, formatInr, regex cache)
+    ├── db-client.js                 # Thin ISOLATED-world RPC client & pure record/archive helpers
+    ├── db.js                        # Service Worker IndexedDB host, indexed queries & O(1) RE LRU cache
+    ├── work-analyzer.js             # Pure work classification, schedule & financial status analyzer (SW + CS)
+    ├── extractor.js                 # Portal HTML/JSON parsers (memoized per batch) & GTOKEN wave fetcher
+    ├── register.js                  # Lazy-loaded Project Register modal, filters, CSV export & Print/PDF builder
+    ├── re-batch.js                  # Lazy-loaded RE Helper modal, inline DPR/MBook chips, TBE & Draft e-MBook editor
     ├── overlay.js                   # Main portal table toolbar, filter pills, MutationObserver & Details Drawer
     ├── overlay.css                  # Scoped UI styles for toolbar, badges, drawer, register & RE modal
     ├── README.md                    # Extension-specific release summary
     └── tests/
-        └── verify_v2.mjs            # Standalone Node.js test suite (no external dependencies)
+        ├── verify_v2.mjs            # Standalone Node.js test runner (no external dependencies)
+        ├── helpers/                 # Shared VM runner & minimal DOM/IndexedDB shims
+        └── suites/                  # Modular test suites (01-05)
 ```
 
 ---

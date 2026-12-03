@@ -23,11 +23,14 @@
   }
 
   const rowMetaMap = new WeakMap();
+  const CALL_WORK_FILE_RE = /callworkfiledetails\([^,]+,\s*[^,]+,\s*['"]?(\d+)['"]?\s*\)/;
   let currentTable = null;
   let currentDt = null;
   let currentSettings = null;
   let dtFilterRegistered = false;
   let pendingPageChange = false;
+  let boundDrawGen = 0;
+  let cachedAllRows = null;
   let reRefreshCleanupTimer = null;
   let reRefreshSeq = 0;
   let reRefreshActiveJq = null;
@@ -171,14 +174,20 @@
     if (tds.length < 5) return null;
 
     let fileId = '';
-    const nodes = [tr, ...Array.from(tr.querySelectorAll('[onclick]'))];
-    for (let i = 0; i < nodes.length; i++) {
-      const m = (nodes[i].getAttribute('onclick') || '').match(
-        /callworkfiledetails\([^,]+,\s*[^,]+,\s*['"]?(\d+)['"]?\s*\)/
-      );
-      if (m && m[1]) {
-        fileId = m[1];
-        break;
+    const trOnclick = typeof tr.getAttribute === 'function' ? tr.getAttribute('onclick') || '' : '';
+    const trMatch = trOnclick ? trOnclick.match(CALL_WORK_FILE_RE) : null;
+    if (trMatch && trMatch[1]) {
+      fileId = trMatch[1];
+    } else {
+      const onclickEls = tr.querySelectorAll('[onclick]');
+      for (let i = 0; i < onclickEls.length; i++) {
+        const el = onclickEls[i];
+        const oc = typeof el.getAttribute === 'function' ? el.getAttribute('onclick') || '' : '';
+        const m = oc ? oc.match(CALL_WORK_FILE_RE) : null;
+        if (m && m[1]) {
+          fileId = m[1];
+          break;
+        }
       }
     }
     if (!fileId) return null;
@@ -273,58 +282,94 @@
           dtFilterRegistered = true;
         }
 
-        jq(table)
-          .off('page.dt.p3h draw.dt.p3h')
-          .on('page.dt.p3h', function () {
-            pendingPageChange = true;
-          })
-          .on('draw.dt.p3h', function () {
-            const pageChanged = pendingPageChange;
-            pendingPageChange = false;
-            if (pageChanged) {
-              try {
-                if (
-                  document.activeElement &&
-                  document.activeElement.closest &&
-                  document.activeElement.closest('.dataTables_paginate')
-                ) {
-                  document.activeElement.blur();
+        if (newlyBound) {
+          boundDrawGen++;
+          cachedAllRows = null;
+          pendingPageChange = false;
+          jq(table)
+            .off('page.dt.p3h draw.dt.p3h destroy.dt.p3h')
+            .on('page.dt.p3h', function () {
+              pendingPageChange = true;
+            })
+            .on('draw.dt.p3h', function () {
+              boundDrawGen++;
+              cachedAllRows = null;
+              const pageChanged = pendingPageChange;
+              pendingPageChange = false;
+              if (pageChanged) {
+                try {
+                  if (
+                    document.activeElement &&
+                    document.activeElement.closest &&
+                    document.activeElement.closest('.dataTables_paginate')
+                  ) {
+                    document.activeElement.blur();
+                  }
+                } catch (_e) {}
+                if (typeof setTimeout === 'function') {
+                  setTimeout(() => {
+                    try {
+                      if (
+                        document.activeElement &&
+                        document.activeElement.closest &&
+                        document.activeElement.closest('.dataTables_paginate')
+                      ) {
+                        document.activeElement.blur();
+                      }
+                    } catch (_e) {}
+                  }, 0);
                 }
-              } catch (_e) {}
-              if (typeof setTimeout === 'function') {
-                setTimeout(() => {
-                  try {
-                    if (
-                      document.activeElement &&
-                      document.activeElement.closest &&
-                      document.activeElement.closest('.dataTables_paginate')
-                    ) {
-                      document.activeElement.blur();
-                    }
-                  } catch (_e) {}
-                }, 0);
               }
-            }
-            document.dispatchEvent(
-              new CustomEvent('p3h:dt:draw', {
-                detail: JSON.stringify({ pageChanged }),
-              })
-            );
-          });
+              document.dispatchEvent(
+                new CustomEvent('p3h:dt:draw', {
+                  detail: JSON.stringify({ pageChanged }),
+                })
+              );
+            })
+            .on('destroy.dt.p3h', function () {
+              boundDrawGen++;
+              cachedAllRows = null;
+              pendingPageChange = false;
+              currentTable = null;
+              currentSettings = null;
+              currentDt = null;
+            });
+        }
 
         return { hasDt: true, newlyBound };
       }
 
       case 'dt:getAllRows': {
-        const { dt } = resolveTableAndDt(payload && payload.selector);
+        const { table, dt } = resolveTableAndDt(payload && payload.selector);
         if (!dt) return { hasDt: false, rows: [] };
+        const settingsObj =
+          dt && dt.settings && typeof dt.settings === 'function' ? dt.settings()[0] || dt : dt;
+        const rowsApi = dt.rows();
+        const rowCount =
+          rowsApi && typeof rowsApi.count === 'function' ? rowsApi.count() : null;
+        if (
+          cachedAllRows &&
+          cachedAllRows.gen === boundDrawGen &&
+          cachedAllRows.table === table &&
+          cachedAllRows.settings === settingsObj &&
+          (rowCount === null || cachedAllRows.rowCount === rowCount)
+        ) {
+          return { hasDt: true, rows: cachedAllRows.rows };
+        }
         const rows = [];
-        dt.rows()
+        rowsApi
           .nodes()
           .each((tr) => {
             const meta = extractRowMetaFromTr(tr);
             if (meta) rows.push(meta);
           });
+        cachedAllRows = {
+          gen: boundDrawGen,
+          table,
+          settings: settingsObj,
+          rowCount: rowCount === null ? rows.length : rowCount,
+          rows,
+        };
         return { hasDt: true, rows };
       }
 
@@ -366,6 +411,8 @@
         filterState.active = false;
         filterState.visibleSet = null;
         pendingPageChange = false;
+        boundDrawGen++;
+        cachedAllRows = null;
         currentTable = null;
         currentSettings = null;
         currentDt = null;
@@ -415,6 +462,10 @@
           hasMeasurementFormOpen,
           canRefreshHeading: typeof window.re_change_heading === 'function',
           canRefreshLeftList: typeof window.call_left_spec_list === 'function',
+          jqActive:
+            window.jQuery && Number.isFinite(Number(window.jQuery.active))
+              ? Number(window.jQuery.active)
+              : 0,
         };
       }
 
@@ -540,21 +591,33 @@
           const startTs = Date.now();
           let ajaxIdleAt = 0;
           let settled = false;
-          let pollTimer = null;
+          let safetyTimer = null;
           let settleTimer = null;
+          let maxWaitTimer = null;
+          let specObserver = null;
           let jq = null;
           let sawAjaxActivity = false;
           let onAjaxSend = null;
           let onAjaxStop = null;
 
           const cleanup = () => {
-            if (pollTimer) {
-              clearInterval(pollTimer);
-              pollTimer = null;
+            if (safetyTimer) {
+              clearTimeout(safetyTimer);
+              safetyTimer = null;
             }
             if (settleTimer) {
               clearTimeout(settleTimer);
               settleTimer = null;
+            }
+            if (maxWaitTimer) {
+              clearTimeout(maxWaitTimer);
+              maxWaitTimer = null;
+            }
+            if (specObserver) {
+              try {
+                specObserver.disconnect();
+              } catch (_e) {}
+              specObserver = null;
             }
             if (jq && typeof jq === 'function') {
               try {
@@ -576,6 +639,14 @@
                   ? String(window.CURHEADID).trim()
                   : '',
             });
+          };
+
+          const scheduleSafetyCheck = (delayMs) => {
+            if (settled || safetyTimer) return;
+            safetyTimer = setTimeout(() => {
+              safetyTimer = null;
+              checkReady();
+            }, Math.max(1, delayMs));
           };
 
           if (typeof window.jQuery === 'function') {
@@ -618,6 +689,7 @@
             const elapsed = now - startTs;
             const waitingPostAjaxWindow = ajaxIdleAt > 0 && now - ajaxIdleAt < 30;
             const postAjaxSettled = ajaxIdleAt > 0 && now - ajaxIdleAt >= 30;
+            const fallbackWaitMs = jq ? 120 : 50;
             const fallbackElapsedOk = jq ? !sawAjaxActivity && elapsed >= 120 : elapsed >= 50;
             if (
               headMatched &&
@@ -630,10 +702,238 @@
             }
             if (elapsed >= 8000) {
               finish();
+              return;
+            }
+            if (!sawAjaxActivity && elapsed < fallbackWaitMs) {
+              scheduleSafetyCheck(fallbackWaitMs - elapsed);
+            } else if (
+              typeof MutationObserver !== 'function' &&
+              jqActive === 0 &&
+              !waitingPostAjaxWindow
+            ) {
+              scheduleSafetyCheck(120);
             }
           };
 
-          pollTimer = setInterval(checkReady, 20);
+          if (typeof MutationObserver === 'function') {
+            try {
+              specObserver = new MutationObserver(() => {
+                checkReady();
+              });
+              const specEl = document.querySelector && document.querySelector('#pt-specifications');
+              const spec2El =
+                document.querySelector && document.querySelector('#pt-specifications2');
+              const obsOpts = {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                characterData: true,
+              };
+              if (specEl) specObserver.observe(specEl, obsOpts);
+              if (spec2El && spec2El !== specEl) specObserver.observe(spec2El, obsOpts);
+              if (!specEl && !spec2El) {
+                const fallbackRoot = document.body || document.documentElement;
+                if (fallbackRoot) specObserver.observe(fallbackRoot, obsOpts);
+              }
+            } catch (_e) {
+              specObserver = null;
+            }
+          }
+
+          maxWaitTimer = setTimeout(() => {
+            finish();
+          }, 8000);
+          checkReady();
+        });
+      }
+
+      case 'emb:refreshEntry': {
+        const activityId =
+          payload && payload.activityId !== undefined && payload.activityId !== null
+            ? String(payload.activityId).trim()
+            : '';
+        const headOrder =
+          payload && payload.headOrder !== undefined && payload.headOrder !== null
+            ? String(payload.headOrder).trim()
+            : '';
+        const estHeadId =
+          payload && payload.estHeadId !== undefined && payload.estHeadId !== null
+            ? String(payload.estHeadId).trim()
+            : '';
+
+        let method = '';
+        let invokeFn = null;
+        if (headOrder && estHeadId && typeof window.callembookByHead === 'function') {
+          method = 'callembookByHead';
+          invokeFn = () => window.callembookByHead(String(activityId), String(headOrder), String(estHeadId));
+        } else if (activityId && typeof window.callembookAE === 'function') {
+          method = 'callembookAE';
+          invokeFn = () => window.callembookAE(String(activityId));
+        } else if (activityId && typeof window.callembook === 'function') {
+          method = 'callembook';
+          invokeFn = () => window.callembook(String(activityId));
+        }
+
+        if (!invokeFn) {
+          return {
+            ok: false,
+            error: 'No e-MBook refresh handler is available on this page.',
+          };
+        }
+
+        return new Promise((resolve) => {
+          const startTs = Date.now();
+          let ajaxIdleAt = 0;
+          let settled = false;
+          let safetyTimer = null;
+          let settleTimer = null;
+          let maxWaitTimer = null;
+          let domObserver = null;
+          let domMutated = false;
+          let sawAjaxActivity = false;
+          let onAjaxSend = null;
+          let onAjaxStop = null;
+          const jq =
+            typeof window.jQuery === 'function'
+              ? window.jQuery
+              : typeof window.$ === 'function'
+              ? window.$
+              : null;
+
+          const cleanup = () => {
+            if (safetyTimer) {
+              clearTimeout(safetyTimer);
+              safetyTimer = null;
+            }
+            if (settleTimer) {
+              clearTimeout(settleTimer);
+              settleTimer = null;
+            }
+            if (maxWaitTimer) {
+              clearTimeout(maxWaitTimer);
+              maxWaitTimer = null;
+            }
+            if (domObserver) {
+              try {
+                domObserver.disconnect();
+              } catch (_e) {}
+              domObserver = null;
+            }
+            if (jq && typeof jq === 'function') {
+              try {
+                if (onAjaxSend) jq(document).off('ajaxSend', onAjaxSend);
+                if (onAjaxStop) jq(document).off('ajaxStop', onAjaxStop);
+              } catch (_e) {}
+            }
+          };
+
+          const finish = (res) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(res);
+          };
+
+          const scheduleSafetyCheck = (delayMs) => {
+            if (settled || safetyTimer) return;
+            safetyTimer = setTimeout(() => {
+              safetyTimer = null;
+              checkReady();
+            }, Math.max(1, delayMs));
+          };
+
+          if (jq) {
+            sawAjaxActivity = typeof jq.active === 'number' && jq.active > 0;
+            onAjaxSend = () => {
+              sawAjaxActivity = true;
+            };
+            onAjaxStop = () => {
+              sawAjaxActivity = true;
+              ajaxIdleAt = Date.now();
+              if (settleTimer) clearTimeout(settleTimer);
+              settleTimer = setTimeout(() => {
+                settleTimer = null;
+                checkReady();
+              }, 30);
+            };
+            try {
+              jq(document).on('ajaxSend', onAjaxSend);
+            } catch (_e) {
+              onAjaxSend = null;
+            }
+            try {
+              jq(document).on('ajaxStop', onAjaxStop);
+            } catch (_e) {
+              onAjaxStop = null;
+            }
+          }
+
+          if (typeof MutationObserver === 'function') {
+            try {
+              domObserver = new MutationObserver(() => {
+                domMutated = true;
+                checkReady();
+              });
+              const specEl = document.querySelector && document.querySelector('#pt-specifications');
+              const rootEl = specEl || document.body || document.documentElement;
+              if (rootEl) {
+                domObserver.observe(rootEl, {
+                  childList: true,
+                  subtree: true,
+                  attributes: true,
+                  characterData: true,
+                });
+              }
+            } catch (_e) {
+              domObserver = null;
+            }
+          }
+
+          const checkReady = () => {
+            if (settled) return;
+            const jqActive = jq && typeof jq.active === 'number' ? jq.active : 0;
+            const now = Date.now();
+            const elapsed = now - startTs;
+            const waitingPostAjaxWindow = ajaxIdleAt > 0 && now - ajaxIdleAt < 30;
+            const postAjaxSettled = ajaxIdleAt > 0 && now - ajaxIdleAt >= 30;
+            const fallbackWaitMs = jq ? 120 : 50;
+            const fallbackElapsedOk = jq ? !sawAjaxActivity && elapsed >= 120 : elapsed >= 50;
+            if (
+              jqActive === 0 &&
+              !waitingPostAjaxWindow &&
+              (postAjaxSettled || (domMutated && !sawAjaxActivity) || fallbackElapsedOk)
+            ) {
+              finish({ ok: true, method });
+              return;
+            }
+            if (elapsed >= 8000) {
+              finish({ ok: true, method });
+              return;
+            }
+            if (!sawAjaxActivity && elapsed < fallbackWaitMs) {
+              scheduleSafetyCheck(fallbackWaitMs - elapsed);
+            } else if (jqActive === 0 && !waitingPostAjaxWindow) {
+              scheduleSafetyCheck(120);
+            }
+          };
+
+          try {
+            invokeFn();
+          } catch (err) {
+            finish({
+              ok: false,
+              method,
+              error: err && err.message ? err.message : String(err),
+            });
+            return;
+          }
+
+          if (jq && typeof jq.active === 'number' && jq.active > 0) {
+            sawAjaxActivity = true;
+          }
+          maxWaitTimer = setTimeout(() => {
+            finish({ ok: true, method });
+          }, 8000);
           checkReady();
         });
       }

@@ -15,11 +15,31 @@
   }
 
   const P3H = (globalScope.__P3H__ = globalScope.__P3H__ || {});
+  const shared =
+    P3H.shared ||
+    (typeof require === 'function'
+      ? (() => {
+          try {
+            return require('./shared.js');
+          } catch (_e) {
+            return null;
+          }
+        })()
+      : null);
   const db = P3H.db;
   const extractor = P3H.extractor;
-  const register = P3H.register;
+
+  function getRegister() {
+    return P3H.register || null;
+  }
 
   const TABLE_SELECTOR = '#pt-file_table_list';
+  const RE_WORKSPACE_SELECTOR = '.pt-left-est, #pt-specifications, #pt-specifications2';
+  const EMBOOK_ENTRY_WORKSPACE_SELECTOR =
+    '#pt-slide-left ul#tabs a.active[onclick*="callembook"], #pt-slide-left [onclick*="callembookprevioustab"], #pt-side-menu-full a.active[onclick*="callembook"]';
+  const P3H_UI_INTERNAL_SELECTOR =
+    (shared && shared.P3H_UI_INTERNAL_SELECTOR) ||
+    '#p3h-toolbar, #p3h-drawer, #p3h-drawer-backdrop, #p3h-register-modal, .p3h-cell-meta, #p3h-re-modal-overlay, #p3h-re-split-backdrop, #p3h-re-batch-btn, .p3h-re-trigger-btn, #p3h-re-helper-btn, .p3h-re-helper-btn, .p3h-re-item-helper, #p3h-emb-tbe-bar, .p3h-emb-tbe-bar, #p3h-emb-tbe-modal, .p3h-emb-item-helper, #p3h-emb-totals-bar, .p3h-emb-totals-bar, #p3h-emb-extra-modal, .p3h-emb-extra-modal';
 
   const TARGET_OPTIONS = [
     { key: 'unscanned', label: 'New / Unscanned Works', defaultChecked: true },
@@ -46,18 +66,19 @@
     'unscanned',
   ];
 
-  const WORK_STATUS_PRESETS = (register && register.WORK_STATUS_PRESETS) || [
-    'Not Started',
-    'Site Handed Over',
-    'In Progress',
-    'Material Procured',
-    'Wiring / Piping Completed',
-    'Testing & Commissioning',
-    'Work Completed',
-    'M-Book Closed',
-    'Bill Submitted',
-    'Held Up / Site Issue',
-  ];
+  const WORK_STATUS_PRESETS = (shared && shared.WORK_STATUS_PRESETS) ||
+    (getRegister() && getRegister().WORK_STATUS_PRESETS) || [
+      'Not Started',
+      'Site Handed Over',
+      'In Progress',
+      'Material Procured',
+      'Wiring / Piping Completed',
+      'Testing & Commissioning',
+      'Work Completed',
+      'M-Book Closed',
+      'Bill Submitted',
+      'Held Up / Site Issue',
+    ];
 
   const rowMetaCache = typeof WeakMap === 'function' ? new WeakMap() : null;
   const summaryCache = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -77,8 +98,13 @@
     statusMessage: '',
     currentTable: null,
     hasDt: false,
+    dtFilterActive: false,
     allRowsCache: [],
+    cachedAllRowsMeta: null,
+    allRowsMetaDirty: true,
     drawerFileId: null,
+    drawerMeta: null,
+    drawerRecord: null,
     drawerScopeKey: '',
     drawerTimelineDesc: false,
     pickerTargets: new Set(TARGET_OPTIONS.filter((o) => o.defaultChecked).map((o) => o.key)),
@@ -93,22 +119,214 @@
   let globalListenersBound = false;
   let pendingPaginationScroll = false;
   let pendingPaginationTimer = null;
+  let pendingPaginationRaf = null;
+  let registerLoadPromise = null;
+  let reBatchLoadPromise = null;
+  let embookReTbeLoadPromise = null;
+  let embookExtraItemsLoadPromise = null;
+
+  function invalidateRowsMetaCache() {
+    state.cachedAllRowsMeta = null;
+    state.allRowsMetaDirty = true;
+  }
+
+  function resolveLazyModuleUrl(filename) {
+    if (
+      typeof chrome !== 'undefined' &&
+      chrome.runtime &&
+      typeof chrome.runtime.getURL === 'function'
+    ) {
+      return chrome.runtime.getURL(filename);
+    }
+    return filename;
+  }
+
+  function dynamicImportModule(url) {
+    const cfg = P3H.__testConfig;
+    if (cfg && typeof cfg.dynamicImport === 'function') {
+      return cfg.dynamicImport(url);
+    }
+    return import(url);
+  }
+
+  function makeLazyModuleLoader(propKey, filename, getCache, setCache) {
+    return function ensureModuleLoaded() {
+      if (P3H[propKey]) {
+        return Promise.resolve(P3H[propKey]);
+      }
+      const existing = getCache();
+      if (existing) return existing;
+      const url = resolveLazyModuleUrl(filename);
+      const p = Promise.resolve()
+        .then(() => dynamicImportModule(url))
+        .then(() => {
+          if (!P3H[propKey]) {
+            throw new Error(`Lazy module ${filename} did not attach P3H.${propKey}`);
+          }
+          setCache(null);
+          return P3H[propKey];
+        })
+        .catch((err) => {
+          setCache(null);
+          throw err;
+        });
+      setCache(p);
+      return p;
+    };
+  }
+
+  const ensureRegisterLoaded = makeLazyModuleLoader(
+    'register',
+    'register.js',
+    () => registerLoadPromise,
+    (p) => {
+      registerLoadPromise = p;
+    }
+  );
+
+  const ensureReBatchLoaded = makeLazyModuleLoader(
+    'reBatch',
+    're-batch.js',
+    () => reBatchLoadPromise,
+    (p) => {
+      reBatchLoadPromise = p;
+    }
+  );
+
+  const loadEmbookReTbeModule = makeLazyModuleLoader(
+    'embookReTbe',
+    'embook-re-tbe.js',
+    () => embookReTbeLoadPromise,
+    (p) => {
+      embookReTbeLoadPromise = p;
+    }
+  );
+
+  const loadEmbookExtraItemsModule = makeLazyModuleLoader(
+    'embookExtraItems',
+    'embook-extra-items.js',
+    () => embookExtraItemsLoadPromise,
+    (p) => {
+      embookExtraItemsLoadPromise = p;
+    }
+  );
+
+  function ensureEmbookReTbeLoaded() {
+    if (P3H.embookReTbe && P3H.embookExtraItems) return Promise.resolve(P3H.embookReTbe);
+    return ensureReBatchLoaded()
+      .then(() => loadEmbookReTbeModule())
+      .then((mod) => loadEmbookExtraItemsModule().catch(() => null).then(() => mod));
+  }
+
+  async function refreshRegisterIfOpen() {
+    const reg = getRegister();
+    if (reg && typeof reg.refreshIfOpen === 'function') {
+      await reg.refreshIfOpen();
+    }
+  }
 
   function escapeHtml(str) {
+    if (shared && typeof shared.escapeHtml === 'function') return shared.escapeHtml(str);
     if (db && typeof db.escapeHtml === 'function') return db.escapeHtml(str);
-    return String(str == null ? '' : str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
+    return String(str == null ? '' : str);
   }
 
   function csvEscape(val) {
+    if (shared && typeof shared.csvEscape === 'function') return shared.csvEscape(val);
     if (db && typeof db.csvEscape === 'function') return db.csvEscape(val);
-    const raw = String(val == null ? '' : val);
-    const safe = typeof val !== 'number' && /^[\t\r ]*[=+\-@]/.test(raw) ? "'" + raw : raw;
-    return /[",\r\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
+    return String(val == null ? '' : val);
+  }
+
+  function renderDueDateProgressBadgeHtml(dueDate, periodProgress, prefixLabel, isExtended) {
+    const reg = getRegister();
+    if (reg && typeof reg.renderDueDateProgressBadgeHtml === 'function') {
+      return reg.renderDueDateProgressBadgeHtml(dueDate, periodProgress, prefixLabel, isExtended);
+    }
+    const dt = String(dueDate || '').trim();
+    const prefix = String(prefixLabel || '').trim();
+    if (!periodProgress) {
+      const txt = prefix && dt ? `${prefix}: ${dt}` : dt;
+      return escapeHtml(txt);
+    }
+    const labelText = (prefix ? `${prefix}: ` : '') + (dt || '');
+    const titleText =
+      (prefix ? `${prefix} — ` : '') +
+      `Agreement Due: ${dt || '—'} · ${periodProgress.detailLabel} (${periodProgress.elapsedDays}/${periodProgress.totalDays}d)` +
+      (isExtended ? ' (Extended)' : '');
+    const safeFill = Math.max(0, Math.min(100, Number(periodProgress.barFillPct) || 0));
+    return `<span class="p3h-due-bar-badge p3h-zone-${escapeHtml(periodProgress.zone)}" title="${escapeHtml(
+      titleText
+    )}"><span class="p3h-due-bar-fill" style="width:${safeFill}%;"></span><span class="p3h-due-bar-mark" title="100% Agreement Period"></span><span class="p3h-due-bar-text"><span>${escapeHtml(
+      labelText
+    )}</span><span class="p3h-due-bar-pct">${escapeHtml(periodProgress.shortLabel)}</span></span></span>`;
+  }
+
+  function renderMilestoneTimelineHtml(history, options) {
+    const reg = getRegister();
+    if (reg && typeof reg.renderMilestoneTimelineHtml === 'function') {
+      return reg.renderMilestoneTimelineHtml(history, options);
+    }
+    const opts = options || {};
+    const list =
+      db && typeof db.normalizeProgressHistory === 'function'
+        ? db.normalizeProgressHistory(history)
+        : Array.isArray(history)
+        ? history
+        : [];
+    const allowDelete = Boolean(opts.allowDelete);
+    const descending = Boolean(opts.descending);
+    if (list.length === 0) {
+      return '<div class="p3h-ms-empty">No timestamped progress milestones recorded yet.</div>';
+    }
+    const enriched = list.map((item, idx) => {
+      const prev = idx > 0 ? list[idx - 1] : null;
+      const curPct = typeof item.physicalProgress === 'number' ? item.physicalProgress : null;
+      const prevPct = prev && typeof prev.physicalProgress === 'number' ? prev.physicalProgress : null;
+      const delta = curPct !== null && prevPct !== null ? Math.round((curPct - prevPct) * 100) / 100 : null;
+      return { ...item, delta, index: idx };
+    });
+    const ordered = descending ? [...enriched].reverse() : enriched;
+    return `<div class="p3h-milestone-timeline">
+      ${ordered
+        .map((m) => {
+          const pct = m.physicalProgress;
+          const dotCls =
+            pct === 100
+              ? 'p3h-ms-dot-done'
+              : pct !== null && pct > 0
+              ? 'p3h-ms-dot-active'
+              : 'p3h-ms-dot-start';
+          const tsTxt = db ? db.formatProgressTimestamp(m.timestamp) : m.timestamp;
+          const deltaBadge =
+            m.delta !== null && m.delta !== 0
+              ? `<span class="p3h-ms-delta ${m.delta > 0 ? 'p3h-ms-delta-up' : 'p3h-ms-delta-down'}">${
+                  m.delta > 0 ? '+' : ''
+                }${m.delta}%</span>`
+              : '';
+          const delBtn = allowDelete
+            ? `<button type="button" class="p3h-ms-del" data-del-ms="${escapeHtml(m.id)}" title="Delete milestone">×</button>`
+            : '';
+          return `
+            <div class="p3h-ms-item">
+              <div class="p3h-ms-rail">
+                <span class="p3h-ms-dot ${dotCls}"></span>
+              </div>
+              <div class="p3h-ms-card">
+                <div class="p3h-ms-head">
+                  <span class="p3h-ms-ts">${escapeHtml(tsTxt)}</span>
+                  <span class="p3h-ms-badges">
+                    ${pct !== null ? `<span class="p3h-ms-pct">${escapeHtml(pct + '%')}</span>` : ''}
+                    ${deltaBadge}
+                    ${delBtn}
+                  </span>
+                </div>
+                ${m.workStatus ? `<div class="p3h-ms-status">${escapeHtml(m.workStatus)}</div>` : ''}
+                ${m.remarks ? `<div class="p3h-ms-remarks">${escapeHtml(m.remarks)}</div>` : ''}
+              </div>
+            </div>`;
+        })
+        .join('')}
+    </div>`;
   }
 
   function getWorkSummary(rec) {
@@ -123,24 +341,34 @@
     return extractor.summarizeWork(rec);
   }
 
+  function getManualArchiveFlags(rec, summary) {
+    let isFullManual = Boolean(
+      (summary && summary.isFullyManuallyArchived) || (rec && rec.isManuallyArchived)
+    );
+    let hasManual =
+      isFullManual ||
+      Boolean((summary && summary.hasAnyManualArchive) || (rec && rec.hasManualArchive));
+    const ud = !isFullManual || !hasManual ? rec && rec.userData : null;
+    if (ud) {
+      if (!isFullManual && ud.manualArchive && ud.manualArchive.archived) {
+        isFullManual = true;
+        hasManual = true;
+      }
+      if (!hasManual && ud.activityOverrides && typeof ud.activityOverrides === 'object') {
+        hasManual = Object.values(ud.activityOverrides).some((ov) =>
+          Boolean(ov && ov.manualArchive && ov.manualArchive.archived)
+        );
+      }
+    }
+    return { isFullManual, hasManual };
+  }
+
   function isFullyManuallyArchived(rec, summary) {
-    if (summary && summary.isFullyManuallyArchived) return true;
-    if (rec && rec.isManuallyArchived) return true;
-    const ud = rec && rec.userData;
-    return Boolean(ud && ud.manualArchive && ud.manualArchive.archived);
+    return getManualArchiveFlags(rec, summary).isFullManual;
   }
 
   function hasAnyManualArchive(rec, summary) {
-    if (isFullyManuallyArchived(rec, summary)) return true;
-    if (summary && summary.hasAnyManualArchive) return true;
-    if (rec && rec.hasManualArchive) return true;
-    const overrides = rec && rec.userData && rec.userData.activityOverrides;
-    if (overrides && typeof overrides === 'object') {
-      return Object.values(overrides).some((ov) =>
-        Boolean(ov && ov.manualArchive && ov.manualArchive.archived)
-      );
-    }
-    return false;
+    return getManualArchiveFlags(rec, summary).hasManual;
   }
 
   function isWorkArchivedRec(rec, summary) {
@@ -202,16 +430,28 @@
     return meta;
   }
 
-  function getAllTableRowsMeta(table) {
+  function getAllTableRowsMeta(table, forceRefresh) {
     if (!table) return [];
+    if (
+      !forceRefresh &&
+      !state.allRowsMetaDirty &&
+      state.cachedAllRowsMeta &&
+      state.cachedAllRowsMeta.table === table &&
+      Array.isArray(state.cachedAllRowsMeta.rows)
+    ) {
+      return state.cachedAllRowsMeta.rows;
+    }
     const res =
       extractor && typeof extractor.syncBridgeCall === 'function'
         ? extractor.syncBridgeCall('dt:getAllRows', { selector: TABLE_SELECTOR })
         : { bridged: false };
     if (res && res.bridged && res.ok && res.result && res.result.hasDt) {
       state.hasDt = true;
-      state.allRowsCache = res.result.rows || [];
-      return state.allRowsCache;
+      const rows = res.result.rows || [];
+      state.allRowsCache = rows;
+      state.cachedAllRowsMeta = { table, rows, rowCount: rows.length };
+      state.allRowsMetaDirty = false;
+      return rows;
     }
 
     state.hasDt = false;
@@ -221,6 +461,8 @@
       if (meta) list.push(meta);
     });
     state.allRowsCache = list;
+    state.cachedAllRowsMeta = { table, rows: list, rowCount: list.length };
+    state.allRowsMetaDirty = false;
     return list;
   }
 
@@ -288,7 +530,7 @@
 
   async function syncTableCacheFromDb(table) {
     if (!state.dbReady || !table) return;
-    const rows = getAllTableRowsMeta(table);
+    const rows = getAllTableRowsMeta(table, true);
     const fileIds = rows.map((r) => r.fileId);
     const [loaded, counts] = await Promise.all([db.getWorksByFileIds(fileIds), db.getCounts()]);
     const nextMap = Object.create(null);
@@ -324,10 +566,12 @@
 
     if (state.hasDt && extractor && typeof extractor.syncBridgeCall === 'function') {
       if (!isFiltered) {
+        const shouldRedraw = Boolean(state.dtFilterActive);
+        state.dtFilterActive = false;
         extractor.syncBridgeCall('dt:setVisibleFileIds', {
           selector: TABLE_SELECTOR,
           active: false,
-          draw: true,
+          draw: shouldRedraw,
           resetPaging: Boolean(resetPaging),
         });
         return;
@@ -341,6 +585,7 @@
           visibleIds.push(r.fileId);
         }
       });
+      state.dtFilterActive = true;
       extractor.syncBridgeCall('dt:setVisibleFileIds', {
         selector: TABLE_SELECTOR,
         active: true,
@@ -466,7 +711,7 @@
             const actProg = computeActivityPeriodProgress(a, null, today);
             const effDue = actExtDate || actCompDate;
             if (actProg && actCompDate) {
-              actDueHtml = register.renderDueDateProgressBadgeHtml(
+              actDueHtml = renderDueDateProgressBadgeHtml(
                 actCompDate,
                 actProg,
                 '',
@@ -614,7 +859,7 @@
       const effDue = entry.extendedDate || entry.compDate;
       if (entry.prog && entry.compDate) {
         compDueHtmlList.push(
-          register.renderDueDateProgressBadgeHtml(
+          renderDueDateProgressBadgeHtml(
             entry.compDate,
             entry.prog,
             entry.prefix,
@@ -655,7 +900,7 @@
         });
         compDueHtmlList.push(
           fallbackProg
-            ? register.renderDueDateProgressBadgeHtml(
+            ? renderDueDateProgressBadgeHtml(
                 completionDate,
                 fallbackProg,
                 '',
@@ -697,16 +942,32 @@
   function renderVisibleRowBadges(table, force, targetFileId) {
     if (!table) return;
 
-    const rowNodes = Array.from(table.querySelectorAll('tbody tr'));
-    const todayDmy = extractor.getTodayDmy();
+    const targetSet =
+      targetFileId instanceof Set
+        ? targetFileId
+        : Array.isArray(targetFileId)
+        ? new Set(targetFileId.map(String))
+        : targetFileId !== undefined && targetFileId !== null && targetFileId !== ''
+        ? new Set([String(targetFileId)])
+        : null;
+    if (targetSet && targetSet.size === 0) return;
 
-    rowNodes.forEach((tr) => {
+    const rowNodes = table.querySelectorAll('tbody tr');
+    const todayDmy = extractor.getTodayDmy();
+    let matchedCount = 0;
+
+    for (let i = 0; i < rowNodes.length; i++) {
+      const tr = rowNodes[i];
       const meta = extractRowMetaFromTr(tr);
-      if (!meta) return;
-      if (targetFileId && meta.fileId !== String(targetFileId)) return;
+      if (!meta) continue;
+      if (targetSet && !targetSet.has(meta.fileId)) continue;
+      matchedCount++;
 
       const subjTd = tr.querySelectorAll('td')[2];
-      if (!subjTd) return;
+      if (!subjTd) {
+        if (targetSet && matchedCount >= targetSet.size) break;
+        continue;
+      }
 
       const cached = state.worksByFileId[meta.fileId];
       const pd = cached && cached.projectDetails;
@@ -750,16 +1011,27 @@
 
       let container = subjTd.querySelector('.p3h-cell-meta');
       if (!force && container && container.getAttribute('data-p3h-sig') === sig) {
-        return;
+        if (targetSet && matchedCount >= targetSet.size) break;
+        continue;
       }
+
+      const badgeHtml = renderWorkRowBadgesHtml(cached, summary, todayDmy);
+      if (container && container._p3hBadgeHtmlSig === badgeHtml) {
+        container.setAttribute('data-p3h-sig', sig);
+        if (targetSet && matchedCount >= targetSet.size) break;
+        continue;
+      }
+
       if (!container) {
         container = document.createElement('div');
         container.className = 'p3h-cell-meta';
         subjTd.appendChild(container);
       }
       container.setAttribute('data-p3h-sig', sig);
-      container.innerHTML = renderWorkRowBadgesHtml(cached, summary, todayDmy);
-    });
+      container._p3hBadgeHtmlSig = badgeHtml;
+      container.innerHTML = badgeHtml;
+      if (targetSet && matchedCount >= targetSet.size) break;
+    }
   }
 
   function getTargetedQueueRows(allRows, targetKeys, options) {
@@ -786,23 +1058,31 @@
     });
   }
 
-  function updateActivityFilterOptions(allRows) {
+  function updateActivityFilterOptions(allRows, precomputedActSet) {
     const sel = document.getElementById('p3h-activity-filter');
     if (!sel) return;
-    const actSet = new Set();
-    (allRows || []).forEach((r) => {
-      const rec = state.worksByFileId[r.fileId];
-      if (!rec) return;
-      const sum = getWorkSummary(rec);
-      (sum.activityNames || []).forEach((name) => actSet.add(name));
-    });
+    let actSet = precomputedActSet;
+    if (!actSet) {
+      actSet = new Set();
+      (allRows || []).forEach((r) => {
+        const rec = state.worksByFileId[r.fileId];
+        if (!rec) return;
+        const sum = getWorkSummary(rec);
+        (sum.activityNames || []).forEach((name) => actSet.add(name));
+      });
+    }
     const sorted = Array.from(actSet).sort((a, b) => a.localeCompare(b));
+    const sig = JSON.stringify(sorted);
     const prev = state.activeActivityFilter;
-    sel.innerHTML =
-      `<option value="all">All Activities (${sorted.length})</option>` +
-      sorted.map((a) => `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join('');
-    sel.value = sorted.includes(prev) ? prev : 'all';
-    state.activeActivityFilter = sel.value;
+    if (sel._prevActivitySig !== sig) {
+      sel.innerHTML =
+        `<option value="all">All Activities (${sorted.length})</option>` +
+        sorted.map((a) => `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join('');
+      sel._prevActivitySig = sig;
+    }
+    const nextVal = sorted.includes(prev) ? prev : 'all';
+    if (sel.value !== nextVal) sel.value = nextVal;
+    state.activeActivityFilter = nextVal;
   }
 
   function updateToolbarUI(table) {
@@ -810,20 +1090,55 @@
     if (!toolbar || !table) return;
 
     const allRows = getAllTableRowsMeta(table);
-    updateActivityFilterOptions(allRows);
-
+    const actSet = new Set();
     const counts = { all: allRows.length };
-    FILTER_COUNT_KEYS.forEach((k) => {
-      counts[k] = 0;
-    });
+    for (let i = 0; i < FILTER_COUNT_KEYS.length; i++) {
+      counts[FILTER_COUNT_KEYS[i]] = 0;
+    }
 
-    allRows.forEach((r) => {
+    for (let i = 0; i < allRows.length; i++) {
+      const r = allRows[i];
       const rec = state.worksByFileId[r.fileId];
       const sum = getWorkSummary(rec);
-      FILTER_COUNT_KEYS.forEach((k) => {
-        if (matchesFilter(sum, rec, k, 'all')) counts[k]++;
-      });
-    });
+      if (rec && sum && sum.activityNames) {
+        for (let ai = 0; ai < sum.activityNames.length; ai++) {
+          actSet.add(sum.activityNames[ai]);
+        }
+      }
+      const isFullManual = isFullyManuallyArchived(rec, sum);
+      const hasManual = isFullManual || hasAnyManualArchive(rec, sum);
+      const scanned = Boolean(sum && sum.scanned);
+      const cat = sum ? sum.categoryKey : '';
+
+      if (sum && sum.isFullyFinalized) counts.final++;
+      if (scanned && !sum.isFullyFinalized && !isFullManual) counts.not_final++;
+      if (scanned && !isFullManual) {
+        const fallbackPd = sum.hasIndependentActivities ? null : rec && rec.projectDetails;
+        const acts = sum.activities || [];
+        for (let ai = 0; ai < acts.length; ai++) {
+          const act = acts[ai];
+          if (!act.isFinalized && !act.isManuallyArchived && act.isMbookOpen) {
+            const prog = computeActivityPeriodProgress(act, fallbackPd);
+            if (prog && prog.reached75) {
+              counts.open_mbook_75++;
+              break;
+            }
+          }
+        }
+      }
+      if (hasManual) counts.manually_archived++;
+      if (sum && sum.hasMbookClosedNoFinal) counts.mbook_closed_no_final++;
+      if (sum && sum.hasPart) counts.has_part++;
+      if (cat === 'part_only' || cat === 'prefinal_only') counts.part_only++;
+      if (cat === 'nobill' || cat === 'cancelled') counts.nobill++;
+      if (cat === 'dpr') counts.dpr++;
+      if (!scanned) counts.unscanned++;
+      if (!isFullManual && extractor.getMissingFields(rec, sum).isIncomplete) {
+        counts.missing_details++;
+      }
+    }
+
+    updateActivityFilterOptions(allRows, actSet);
 
     toolbar.querySelectorAll('[data-p3h-filter]').forEach((btn) => {
       const fKey = btn.getAttribute('data-p3h-filter');
@@ -1033,14 +1348,16 @@
                 { returnRecords: true }
               );
               const recMap = (saved && saved.recordsByFileId) || {};
+              const updatedFileIds = new Set();
               batchRes.results.forEach((rec) => {
                 const fid = String(rec.fileId);
                 const stored = Object.hasOwn(recMap, fid) ? recMap[fid] : rec;
                 state.worksByFileId[fid] = stored;
-                if (state.currentTable && state.currentTable.isConnected) {
-                  renderVisibleRowBadges(state.currentTable, true, fid);
-                }
+                updatedFileIds.add(fid);
               });
+              if (updatedFileIds.size > 0 && state.currentTable && state.currentTable.isConnected) {
+                renderVisibleRowBadges(state.currentTable, true, updatedFileIds);
+              }
             }
 
             state.scanDone += batchRes.results.length;
@@ -1079,7 +1396,7 @@
           renderVisibleRowBadges(state.currentTable, true);
           updateToolbarUI(state.currentTable);
         }
-        await register.refreshIfOpen();
+        await refreshRegisterIfOpen();
       } finally {
         activeScanAbortController = null;
         state.isScanning = false;
@@ -1327,9 +1644,10 @@
       const pd = (rec && rec.projectDetails) || {};
       const ctr = pd.contractor || {};
       const uFields = db.getEffectiveUserFields(rec);
+      const reg = getRegister();
       const regRow =
-        rec && register && typeof register.buildRegisterRow === 'function'
-          ? register.buildRegisterRow(rec, idx)
+        rec && reg && typeof reg.buildRegisterRow === 'function'
+          ? reg.buildRegisterRow(rec, idx)
           : null;
       const schedDates = regRow ? null : extractor.resolveScheduleDates(pd);
       const compDate = regRow ? regRow.completionDate : schedDates.completionDate;
@@ -1444,10 +1762,13 @@
     document.body.appendChild(backdrop);
     document.body.appendChild(drawer);
     drawer.querySelector('#p3h-drawer-close').onclick = closeDrawer;
+    ensureDrawerBodyDelegation(drawer.querySelector('#p3h-drawer-body'));
   }
 
   function closeDrawer() {
     state.drawerFileId = null;
+    state.drawerMeta = null;
+    state.drawerRecord = null;
     state.drawerScopeKey = '';
     document.getElementById('p3h-drawer-backdrop')?.classList.remove('p3h-open');
     document.getElementById('p3h-drawer')?.classList.remove('p3h-open');
@@ -1754,7 +2075,7 @@
               }
             </div>
             <div class="p3h-drawer-ms-scroll">
-              ${register.renderMilestoneTimelineHtml(history, {
+              ${renderMilestoneTimelineHtml(history, {
                 allowDelete: true,
                 descending: state.drawerTimelineDesc,
               })}
@@ -1787,60 +2108,116 @@
     }
   }
 
-  function wireDrawerUserEditor(meta, workRecord, summary) {
-    const syncAfterChange = async (updated) => {
-      if (!updated) return;
-      state.worksByFileId[meta.fileId] = updated;
-      state.dbCounts = await db.getCounts();
-      if (state.drawerFileId === meta.fileId) {
-        renderDrawerContent(meta, updated);
-      }
-      if (state.currentTable) {
-        updateToolbarUI(state.currentTable);
-        renderVisibleRowBadges(state.currentTable, true, meta.fileId);
-        applyActiveFilterToTable(state.currentTable, false);
-      }
-      await register.refreshIfOpen();
-    };
+  async function syncDrawerAfterChange(meta, updated) {
+    if (!updated || !meta) return;
+    state.worksByFileId[meta.fileId] = updated;
+    state.drawerRecord = updated;
+    state.dbCounts = await db.getCounts();
+    if (state.drawerFileId === meta.fileId) {
+      renderDrawerContent(meta, updated);
+    }
+    if (state.currentTable) {
+      updateToolbarUI(state.currentTable);
+      renderVisibleRowBadges(state.currentTable, true, meta.fileId);
+      applyActiveFilterToTable(state.currentTable, false);
+    }
+    await refreshRegisterIfOpen();
+  }
 
-    const showInlineArchivePrompt = (activityKey, label) => {
-      const box = document.getElementById('p3h-drawer-arch-prompt');
-      if (!box) return;
-      const presets = ['Cancelled', 'Abandoned', 'Dropped', 'Superseded', 'Duplicate'];
-      box.innerHTML = `
-        <div class="p3h-drawer-arch-box">
-          <div style="font-size:12px;font-weight:700;color:#5b21b6;margin-bottom:6px;">
-            Archive ${activityKey ? 'Activity' : 'Work'}: ${escapeHtml(label)}
-          </div>
-          <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">
-            ${presets
-              .map(
-                (p) =>
-                  `<button type="button" class="p3h-pill" data-d-arch-pre="${escapeHtml(p)}">${escapeHtml(
-                    p
-                  )}</button>`
-              )
-              .join('')}
-          </div>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input type="text" id="p3h-d-arch-reason" class="p3h-input" style="flex:1;" placeholder="Reason (e.g., Cancelled / Abandoned)..." />
-            <button type="button" class="p3h-btn p3h-btn-warn" id="p3h-d-arch-go">Confirm</button>
-            <button type="button" class="p3h-btn" id="p3h-d-arch-cancel">Cancel</button>
-          </div>
+  function showInlineDrawerArchivePrompt(activityKey, label) {
+    const box = document.getElementById('p3h-drawer-arch-prompt');
+    if (!box) return;
+    box.dataset.archActKey = activityKey || '';
+    const presets = ['Cancelled', 'Abandoned', 'Dropped', 'Superseded', 'Duplicate'];
+    box.innerHTML = `
+      <div class="p3h-drawer-arch-box">
+        <div style="font-size:12px;font-weight:700;color:#5b21b6;margin-bottom:6px;">
+          Archive ${activityKey ? 'Activity' : 'Work'}: ${escapeHtml(label)}
         </div>
-      `;
-      const inp = box.querySelector('#p3h-d-arch-reason');
-      box.querySelectorAll('[data-d-arch-pre]').forEach((b) => {
-        b.onclick = () => {
-          inp.value = b.getAttribute('data-d-arch-pre') || '';
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">
+          ${presets
+            .map(
+              (p) =>
+                `<button type="button" class="p3h-pill" data-d-arch-pre="${escapeHtml(p)}">${escapeHtml(
+                  p
+                )}</button>`
+            )
+            .join('')}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="text" id="p3h-d-arch-reason" class="p3h-input" style="flex:1;" placeholder="Reason (e.g., Cancelled / Abandoned)..." />
+          <button type="button" class="p3h-btn p3h-btn-warn" id="p3h-d-arch-go">Confirm</button>
+          <button type="button" class="p3h-btn" id="p3h-d-arch-cancel">Cancel</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function collectDrawerEditorPayload(card) {
+    const workStatus = (card.querySelector('#p3h-ud-status')?.value || '').trim();
+    const rawProg = (card.querySelector('#p3h-ud-progress')?.value || '').trim();
+    const parsedProg = rawProg === '' ? null : parseFloat(rawProg);
+    const remarks = (card.querySelector('#p3h-ud-remarks')?.value || '').trim();
+    const extensions = [];
+    card.querySelectorAll('[data-ud-ext-idx]').forEach((rowEl, idx) => {
+      const entry = db.normalizeExtensionEntry(
+        {
+          order: idx + 1,
+          extendedDate: rowEl.querySelector('[data-ud-ext="extendedDate"]')?.value || '',
+          fineAmount: rowEl.querySelector('[data-ud-ext="fineAmount"]')?.value || '',
+          orderNo: rowEl.querySelector('[data-ud-ext="orderNo"]')?.value || '',
+          remarks: rowEl.querySelector('[data-ud-ext="remarks"]')?.value || '',
+        },
+        idx
+      );
+      extensions.push(entry);
+    });
+    return { workStatus, physicalProgress: parsedProg, remarks, extensions };
+  }
+
+  function ensureDrawerBodyDelegation(bodyEl) {
+    if (!bodyEl || typeof bodyEl.addEventListener !== 'function' || bodyEl._p3hDrawerDelegated) {
+      return;
+    }
+    bodyEl._p3hDrawerDelegated = true;
+    if (bodyEl.setAttribute) bodyEl.setAttribute('data-p3h-delegated', '1');
+
+    bodyEl.addEventListener('change', (e) => {
+      const target = e.target;
+      if (!target || target.id !== 'p3h-ud-scope') return;
+      const meta = state.drawerMeta;
+      if (!meta) return;
+      state.drawerScopeKey = target.value;
+      renderDrawerContent(meta, state.worksByFileId[meta.fileId] || state.drawerRecord);
+    });
+
+    bodyEl.addEventListener('click', async (e) => {
+      const target = e.target;
+      const meta = state.drawerMeta;
+      if (!target || !meta) return;
+      const workRecord = state.worksByFileId[meta.fileId] || state.drawerRecord;
+
+      const preBtn = target.closest('[data-d-arch-pre]');
+      if (preBtn && bodyEl.contains(preBtn)) {
+        const inp = bodyEl.querySelector('#p3h-d-arch-reason');
+        if (inp) {
+          inp.value = preBtn.getAttribute('data-d-arch-pre') || '';
           inp.focus();
-        };
-      });
-      box.querySelector('#p3h-d-arch-cancel').onclick = () => {
-        box.innerHTML = '';
-      };
-      box.querySelector('#p3h-d-arch-go').onclick = async () => {
-        const reason = inp.value.trim() || 'Manually Archived';
+        }
+        return;
+      }
+
+      if (target.closest('#p3h-d-arch-cancel')) {
+        const box = bodyEl.querySelector('#p3h-drawer-arch-prompt');
+        if (box) box.innerHTML = '';
+        return;
+      }
+
+      if (target.closest('#p3h-d-arch-go')) {
+        const box = bodyEl.querySelector('#p3h-drawer-arch-prompt');
+        const inp = bodyEl.querySelector('#p3h-d-arch-reason');
+        const activityKey = (box && box.dataset && box.dataset.archActKey) || '';
+        const reason = (inp && inp.value.trim()) || 'Manually Archived';
         const updated = activityKey
           ? await db.setActivityManualArchive(
               meta.fileId,
@@ -1853,133 +2230,82 @@
               { archived: true, reason },
               extractor.analyzeWorkRecord
             );
-        await syncAfterChange(updated);
-      };
-    };
+        await syncDrawerAfterChange(meta, updated);
+        return;
+      }
 
-    const archWorkBtn = document.getElementById('p3h-drawer-archive-work');
-    if (archWorkBtn) {
-      archWorkBtn.onclick = () => showInlineArchivePrompt('', meta.fileNumber || meta.fileId);
-    }
-    const restWorkBtn = document.getElementById('p3h-drawer-restore-work');
-    if (restWorkBtn) {
-      restWorkBtn.onclick = async () => {
+      if (target.closest('#p3h-drawer-archive-work')) {
+        showInlineDrawerArchivePrompt('', meta.fileNumber || meta.fileId);
+        return;
+      }
+
+      if (target.closest('#p3h-drawer-restore-work')) {
         const updated = await db.setWorkManualArchive(
           meta.fileId,
           { archived: false },
           extractor.analyzeWorkRecord
         );
-        await syncAfterChange(updated);
-      };
-    }
+        await syncDrawerAfterChange(meta, updated);
+        return;
+      }
 
-    const isWorkManArch = Boolean(
-      workRecord &&
-        workRecord.userData &&
-        workRecord.userData.manualArchive &&
-        workRecord.userData.manualArchive.archived
-    );
+      const archActBtn = target.closest('[data-drawer-arch-act]');
+      if (archActBtn && bodyEl.contains(archActBtn)) {
+        const actKey = archActBtn.getAttribute('data-drawer-arch-act') || '';
+        const lbl = archActBtn.getAttribute('data-drawer-arch-lbl') || actKey;
+        showInlineDrawerArchivePrompt(actKey, lbl);
+        bodyEl.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
 
-    document.querySelectorAll('[data-drawer-arch-act]').forEach((btn) => {
-      btn.onclick = () => {
-        const actKey = btn.getAttribute('data-drawer-arch-act') || '';
-        const lbl = btn.getAttribute('data-drawer-arch-lbl') || actKey;
-        showInlineArchivePrompt(actKey, lbl);
-        document.getElementById('p3h-drawer-body')?.scrollTo({ top: 0, behavior: 'smooth' });
-      };
-    });
-    document.querySelectorAll('[data-drawer-rest-act]').forEach((btn) => {
-      btn.onclick = async () => {
-        const actKey = btn.getAttribute('data-drawer-rest-act') || '';
+      const restActBtn = target.closest('[data-drawer-rest-act]');
+      if (restActBtn && bodyEl.contains(restActBtn)) {
+        const actKey = restActBtn.getAttribute('data-drawer-rest-act') || '';
+        const isWorkManArch = Boolean(
+          workRecord &&
+            workRecord.userData &&
+            workRecord.userData.manualArchive &&
+            workRecord.userData.manualArchive.archived
+        );
         const updated = await db.setActivityManualArchive(
           meta.fileId,
           actKey,
           { archived: false, clearWorkArchive: isWorkManArch },
           extractor.analyzeWorkRecord
         );
-        await syncAfterChange(updated);
-      };
-    });
-    document.querySelectorAll('[data-drawer-log-act]').forEach((btn) => {
-      btn.onclick = () => {
-        const actKey = btn.getAttribute('data-drawer-log-act') || '';
-        state.drawerScopeKey = actKey;
-        renderDrawerContent(meta, state.worksByFileId[meta.fileId] || workRecord);
+        await syncDrawerAfterChange(meta, updated);
+        return;
+      }
+
+      const logActBtn = target.closest('[data-drawer-log-act]');
+      if (logActBtn && bodyEl.contains(logActBtn)) {
+        state.drawerScopeKey = logActBtn.getAttribute('data-drawer-log-act') || '';
+        renderDrawerContent(meta, workRecord);
         document.getElementById('p3h-ud-card')?.scrollIntoView({ behavior: 'smooth' });
-      };
-    });
+        return;
+      }
 
-    const card = document.getElementById('p3h-ud-card');
-    if (!card) return;
-
-    const scopeSel = card.querySelector('#p3h-ud-scope');
-    if (scopeSel) {
-      scopeSel.onchange = () => {
-        state.drawerScopeKey = scopeSel.value;
-        renderDrawerContent(meta, state.worksByFileId[meta.fileId] || workRecord);
-      };
-    }
-
-    const collectPayload = () => {
-      const workStatus = (card.querySelector('#p3h-ud-status')?.value || '').trim();
-      const rawProg = (card.querySelector('#p3h-ud-progress')?.value || '').trim();
-      const parsedProg = rawProg === '' ? null : parseFloat(rawProg);
-      const remarks = (card.querySelector('#p3h-ud-remarks')?.value || '').trim();
-      const extensions = [];
-      card.querySelectorAll('[data-ud-ext-idx]').forEach((rowEl, idx) => {
-        const entry = db.normalizeExtensionEntry(
-          {
-            order: idx + 1,
-            extendedDate: rowEl.querySelector('[data-ud-ext="extendedDate"]')?.value || '',
-            fineAmount: rowEl.querySelector('[data-ud-ext="fineAmount"]')?.value || '',
-            orderNo: rowEl.querySelector('[data-ud-ext="orderNo"]')?.value || '',
-            remarks: rowEl.querySelector('[data-ud-ext="remarks"]')?.value || '',
-          },
-          idx
-        );
-        extensions.push(entry);
-      });
-      return { workStatus, physicalProgress: parsedProg, remarks, extensions };
-    };
-
-    const persistEditorState = async () => {
-      const payload = collectPayload();
-      const scopeKey = db.resolveUserDataScope(workRecord, state.drawerScopeKey || '');
-      const updated = await db.patchWorkUserTracking(meta.fileId, scopeKey, {
-        workStatus: payload.workStatus,
-        physicalProgress: payload.physicalProgress,
-        extensions: payload.extensions,
-        remarks: payload.remarks,
-        logHistory: true,
-      });
-      if (!updated) return;
-
-      await syncAfterChange(updated);
-      const fb = document.getElementById('p3h-ud-feedback');
-      if (fb) fb.textContent = 'Saved & Milestone Logged!';
-    };
-
-    const orderBtn = card.querySelector('#p3h-drawer-ms-order');
-    if (orderBtn) {
-      orderBtn.onclick = () => {
+      if (target.closest('#p3h-drawer-ms-order')) {
         state.drawerTimelineDesc = !state.drawerTimelineDesc;
-        renderDrawerContent(meta, state.worksByFileId[meta.fileId] || workRecord);
-      };
-    }
+        renderDrawerContent(meta, workRecord);
+        return;
+      }
 
-    card.querySelectorAll('[data-del-ms]').forEach((btn) => {
-      btn.onclick = async () => {
-        const entryId = btn.getAttribute('data-del-ms');
+      const delMsBtn = target.closest('[data-del-ms]');
+      if (delMsBtn && bodyEl.contains(delMsBtn)) {
+        const entryId = delMsBtn.getAttribute('data-del-ms');
         const scopeKey = db.resolveUserDataScope(workRecord, state.drawerScopeKey || '');
         const updated = await db.deleteProgressHistoryEntry(meta.fileId, scopeKey, entryId);
-        await syncAfterChange(updated);
-      };
-    });
+        await syncDrawerAfterChange(meta, updated);
+        return;
+      }
 
-    const addBtn = card.querySelector('#p3h-ud-add-ext');
-    if (addBtn) {
-      addBtn.onclick = () => {
-        const payload = collectPayload();
+      const card = bodyEl.querySelector('#p3h-ud-card');
+      if (!card) return;
+      const addBtn = card.querySelector('#p3h-ud-add-ext');
+
+      if (target.closest('#p3h-ud-add-ext')) {
+        const payload = collectDrawerEditorPayload(card);
         const listEl = card.querySelector('#p3h-ud-ext-list');
         if (!listEl) return;
         const idx = payload.extensions.length;
@@ -1996,28 +2322,42 @@
           <button type="button" class="p3h-btn p3h-btn-danger" data-ud-del="${idx}" title="Remove">×</button>
         `;
         listEl.appendChild(rowDiv);
-        rowDiv.querySelector('[data-ud-del]').onclick = () => {
-          rowDiv.remove();
-          renumberExtensionRows(card, addBtn);
-        };
         renumberExtensionRows(card, addBtn);
-      };
-    }
+        return;
+      }
 
-    card.querySelectorAll('[data-ud-del]').forEach((btn) => {
-      btn.onclick = () => {
-        const rowEl = btn.closest('.p3h-ext-row');
+      const delExtBtn = target.closest('[data-ud-del]');
+      if (delExtBtn && card.contains(delExtBtn)) {
+        const rowEl = delExtBtn.closest('.p3h-ext-row');
         if (rowEl) {
           rowEl.remove();
           renumberExtensionRows(card, addBtn);
         }
-      };
-    });
+        return;
+      }
 
-    const saveBtn = card.querySelector('#p3h-ud-save');
-    if (saveBtn) {
-      saveBtn.onclick = persistEditorState;
-    }
+      if (target.closest('#p3h-ud-save')) {
+        const payload = collectDrawerEditorPayload(card);
+        const scopeKey = db.resolveUserDataScope(workRecord, state.drawerScopeKey || '');
+        const updated = await db.patchWorkUserTracking(meta.fileId, scopeKey, {
+          workStatus: payload.workStatus,
+          physicalProgress: payload.physicalProgress,
+          extensions: payload.extensions,
+          remarks: payload.remarks,
+          logHistory: true,
+        });
+        if (!updated) return;
+        await syncDrawerAfterChange(meta, updated);
+        const fb = document.getElementById('p3h-ud-feedback');
+        if (fb) fb.textContent = 'Saved & Milestone Logged!';
+      }
+    });
+  }
+
+  function wireDrawerUserEditor(meta, workRecord, _summary) {
+    state.drawerMeta = meta;
+    state.drawerRecord = workRecord;
+    ensureDrawerBodyDelegation(document.getElementById('p3h-drawer-body'));
   }
 
   function renderComponentCardsHtml(workRecord, summary) {
@@ -2048,7 +2388,7 @@
         const actComp = actSched.completionDate;
         const dueBarPill =
           actDueProg && actComp
-            ? ' ' + register.renderDueDateProgressBadgeHtml(actComp, actDueProg)
+            ? ' ' + renderDueDateProgressBadgeHtml(actComp, actDueProg)
             : '';
 
         const actKey = c.activityKey || '';
@@ -2238,7 +2578,7 @@
           actUser && (actUser.progressHistory || []).length > 0
             ? `<div class="p3h-act-ms-box">
                 <div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">Activity Milestone Chronology (${actUser.progressHistory.length})</div>
-                ${register.renderMilestoneTimelineHtml(actUser.progressHistory, { allowDelete: false })}
+                ${renderMilestoneTimelineHtml(actUser.progressHistory, { allowDelete: false })}
               </div>`
             : '';
 
@@ -2347,6 +2687,10 @@
     const subEl = document.getElementById('p3h-drawer-subtitle');
     const bodyEl = document.getElementById('p3h-drawer-body');
     if (!titleEl || !subEl || !bodyEl) return;
+
+    state.drawerMeta = meta;
+    state.drawerWorkRecord = workRecord;
+    bodyEl._p3hDrawerContext = { meta, workRecord };
 
     const summary = getWorkSummary(workRecord);
     const isArch = isWorkArchivedRec(workRecord, summary);
@@ -2461,7 +2805,7 @@
         renderVisibleRowBadges(state.currentTable, true, targetFileId);
         applyActiveFilterToTable(state.currentTable, false);
       }
-      await register.refreshIfOpen();
+      await refreshRegisterIfOpen();
     } catch (err) {
       if (state.drawerFileId === targetFileId && bodyEl) {
         bodyEl.innerHTML = `<p style="color:#b91c1c;">Failed to fetch work details: ${escapeHtml(
@@ -2600,31 +2944,46 @@
       });
     };
 
-    toolbar.querySelector('#p3h-open-register-btn').onclick = () => {
-      register.open({
-        onInspectWork: (rawWork) => openDrawerForWork(rawWork),
-        onDataUpdated: async (updatedRec) => {
-          if (updatedRec && updatedRec.fileId) {
-            const fid = String(updatedRec.fileId);
-            state.worksByFileId[fid] = updatedRec;
-            state.dbCounts = await db.getCounts();
-            if (state.currentTable) {
-              renderVisibleRowBadges(state.currentTable, true, fid);
-              updateToolbarUI(state.currentTable);
-              applyActiveFilterToTable(state.currentTable, false);
-            }
+    const openRegisterBtn = toolbar.querySelector('#p3h-open-register-btn');
+    if (openRegisterBtn) {
+      openRegisterBtn.onclick = async () => {
+        try {
+          openRegisterBtn.disabled = true;
+          const reg = await ensureRegisterLoaded();
+          const openFn = reg && (reg.openRegisterModal || reg.open);
+          if (typeof openFn === 'function') {
+            openFn({
+              onInspectWork: (rawWork) => openDrawerForWork(rawWork),
+              onDataUpdated: async (updatedRec) => {
+                if (updatedRec && updatedRec.fileId) {
+                  const fid = String(updatedRec.fileId);
+                  state.worksByFileId[fid] = updatedRec;
+                  state.dbCounts = await db.getCounts();
+                  if (state.currentTable) {
+                    renderVisibleRowBadges(state.currentTable, true, fid);
+                    updateToolbarUI(state.currentTable);
+                    applyActiveFilterToTable(state.currentTable, false);
+                  }
+                }
+              },
+              onDatabaseImported: async () => {
+                if (state.currentTable) {
+                  await syncTableCacheFromDb(state.currentTable);
+                  updateToolbarUI(state.currentTable);
+                  renderVisibleRowBadges(state.currentTable, true);
+                  applyActiveFilterToTable(state.currentTable, false);
+                }
+              },
+            });
           }
-        },
-        onDatabaseImported: async () => {
-          if (state.currentTable) {
-            await syncTableCacheFromDb(state.currentTable);
-            updateToolbarUI(state.currentTable);
-            renderVisibleRowBadges(state.currentTable, true);
-            applyActiveFilterToTable(state.currentTable, false);
-          }
-        },
-      });
-    };
+        } catch (err) {
+          console.warn('[P3H] Failed to load Project Register module:', err);
+          setTransientStatus('Failed to load Project Register module.', 5000);
+        } finally {
+          openRegisterBtn.disabled = false;
+        }
+      };
+    }
 
     toolbar.querySelector('#p3h-export-btn').onclick = exportFilteredCsv;
     toolbar.querySelector('#p3h-clear-btn').onclick = async () => {
@@ -2643,8 +3002,9 @@
       }
       state.worksByFileId = Object.create(null);
       state.dbCounts = await db.getCounts();
-      if (register && typeof register.clearExcludedKeys === 'function') {
-        register.clearExcludedKeys();
+      const reg = getRegister();
+      if (reg && typeof reg.clearExcludedKeys === 'function') {
+        reg.clearExcludedKeys();
       }
       setTransientStatus('Saved data cleared.', 7000);
       if (state.currentTable) {
@@ -2652,7 +3012,7 @@
         renderVisibleRowBadges(state.currentTable, true);
         applyActiveFilterToTable(state.currentTable, false);
       }
-      await register.refreshIfOpen();
+      await refreshRegisterIfOpen();
     };
 
     toolbar.querySelectorAll('[data-p3h-filter]').forEach((btn) => {
@@ -2744,7 +3104,27 @@
     }
   }
 
+  function maybeLoadReBatchIfPresent() {
+    if (!hasDocument || typeof document.querySelector !== 'function') return;
+    if (P3H.reBatch && P3H.embookReTbe) return;
+    if (!P3H.reBatch && document.querySelector(RE_WORKSPACE_SELECTOR)) {
+      ensureReBatchLoaded().catch((err) => {
+        console.warn('[P3H] Failed to load RE Helper module:', err);
+      });
+    }
+    if (
+      !P3H.embookReTbe &&
+      document.querySelector('#pt-specifications') &&
+      document.querySelector(EMBOOK_ENTRY_WORKSPACE_SELECTOR)
+    ) {
+      ensureEmbookReTbeLoaded().catch((err) => {
+        console.warn('[P3H] Failed to load e-MBook RE TBE module:', err);
+      });
+    }
+  }
+
   async function attachToWorksTableIfPresent() {
+    maybeLoadReBatchIfPresent();
     if (state.currentTable && !state.currentTable.isConnected) {
       if (state.isScanning) {
         state.pauseRequested = true;
@@ -2755,8 +3135,10 @@
       closeDrawer();
       state.currentTable = null;
       state.hasDt = false;
+      state.dtFilterActive = false;
       state.worksByFileId = Object.create(null);
       state.allRowsCache = [];
+      state.cachedAllRowsMeta = null;
       const oldToolbar = document.getElementById('p3h-toolbar');
       if (oldToolbar) oldToolbar.remove();
       if (extractor && typeof extractor.syncBridgeCall === 'function') {
@@ -2886,36 +3268,92 @@
 
       document.addEventListener('p3h:dt:draw', (ev) => {
         if (state.currentTable && state.currentTable.isConnected) {
-          renderVisibleRowBadges(state.currentTable, false);
-          let pageChanged = pendingPaginationScroll;
+          let parsed = null;
           if (ev && ev.detail) {
             try {
-              const parsed = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail;
-              if (parsed && parsed.pageChanged) pageChanged = true;
+              parsed = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : ev.detail;
             } catch (_e) {}
           }
+          const detailCount =
+            parsed && typeof parsed.totalRows === 'number'
+              ? parsed.totalRows
+              : parsed && typeof parsed.rowCount === 'number'
+              ? parsed.rowCount
+              : null;
+          if (
+            !state.hasDt ||
+            (parsed && parsed.refreshMeta) ||
+            (state.cachedAllRowsMeta && state.cachedAllRowsMeta.table !== state.currentTable) ||
+            (detailCount !== null &&
+              state.cachedAllRowsMeta &&
+              detailCount !== state.cachedAllRowsMeta.rowCount)
+          ) {
+            state.cachedAllRowsMeta = null;
+          }
+
+          renderVisibleRowBadges(state.currentTable, false);
+          let pageChanged = pendingPaginationScroll;
+          if (parsed && parsed.pageChanged) pageChanged = true;
           pendingPaginationScroll = false;
           if (pendingPaginationTimer) {
             clearTimeout(pendingPaginationTimer);
             pendingPaginationTimer = null;
           }
+          if (pendingPaginationRaf && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(pendingPaginationRaf);
+            pendingPaginationRaf = null;
+          }
           if (pageChanged) {
             const tbl = state.currentTable;
-            const doScroll = () => {
-              if (tbl && tbl.isConnected) scrollWorksTableToTop(tbl);
+            let lastAnchorTop = null;
+            const getAnchorTop = () => {
+              const anchorEl =
+                document.getElementById('p3h-toolbar') ||
+                (tbl && tbl.closest && tbl.closest('.dataTables_wrapper')) ||
+                tbl;
+              return anchorEl && typeof anchorEl.getBoundingClientRect === 'function'
+                ? Math.round(anchorEl.getBoundingClientRect().top)
+                : null;
+            };
+            const doScroll = (isRetry) => {
+              if (!tbl || !tbl.isConnected) return;
+              if (isRetry) {
+                const top = getAnchorTop();
+                const activeEl = document.activeElement;
+                const pagFocused = Boolean(
+                  activeEl && activeEl.closest && activeEl.closest('.dataTables_paginate')
+                );
+                if (
+                  !pagFocused &&
+                  lastAnchorTop !== null &&
+                  top !== null &&
+                  Math.abs(top - lastAnchorTop) <= 2 &&
+                  top >= 0 &&
+                  top <= 24
+                ) {
+                  return;
+                }
+              }
+              scrollWorksTableToTop(tbl);
+              lastAnchorTop = getAnchorTop();
+            };
+            const scheduleRetry = () => {
+              if (typeof setTimeout === 'function') {
+                pendingPaginationTimer = setTimeout(() => {
+                  pendingPaginationTimer = null;
+                  doScroll(true);
+                }, 50);
+              }
             };
             if (typeof requestAnimationFrame === 'function') {
-              requestAnimationFrame(() => {
-                doScroll();
-                if (typeof setTimeout === 'function') {
-                  setTimeout(doScroll, 50);
-                }
+              pendingPaginationRaf = requestAnimationFrame(() => {
+                pendingPaginationRaf = null;
+                doScroll(false);
+                scheduleRetry();
               });
             } else {
-              doScroll();
-              if (typeof setTimeout === 'function') {
-                setTimeout(doScroll, 50);
-              }
+              doScroll(false);
+              scheduleRetry();
             }
           }
         }
@@ -2960,21 +3398,7 @@
         (e) => {
           if (!state.isScanning) return;
           const target = e.target;
-          if (
-            target &&
-            target.closest &&
-            (target.closest('#p3h-toolbar') ||
-              target.closest('.p3h-cell-meta') ||
-              target.closest('#p3h-drawer') ||
-              target.closest('#p3h-drawer-backdrop') ||
-              target.closest('#p3h-register-modal') ||
-              target.closest('#p3h-re-modal-overlay') ||
-              target.closest('#p3h-re-batch-btn') ||
-              target.closest('#p3h-re-helper-btn') ||
-              target.closest('.p3h-re-trigger-btn') ||
-              target.closest('.p3h-re-helper-btn') ||
-              target.closest('.p3h-re-item-helper'))
-          ) {
+          if (target && target.closest && target.closest(P3H_UI_INTERNAL_SELECTOR)) {
             return;
           }
           state.pauseRequested = true;
@@ -2985,18 +3409,26 @@
 
     if (typeof MutationObserver !== 'undefined' && document.body) {
       let timer = null;
+      const internalSelector = `${P3H_UI_INTERNAL_SELECTOR}, #pt-file_table_list, .dataTables_wrapper`;
+      const isInternalTarget = (t) => Boolean(t && t.closest && t.closest(internalSelector));
       const observer = new MutationObserver((mutations) => {
-        const onlyInternal = mutations.every((m) => {
-          const t = m.target;
-          return Boolean(
-            t &&
-              t.closest &&
-              t.closest(
-                '#p3h-toolbar, #p3h-drawer, #p3h-drawer-backdrop, #p3h-register-modal, .p3h-cell-meta, #pt-file_table_list, .dataTables_wrapper, #p3h-re-modal-overlay, #p3h-re-batch-btn, .p3h-re-trigger-btn, #p3h-re-helper-btn, .p3h-re-helper-btn, .p3h-re-item-helper'
-              )
-          );
-        });
-        if (onlyInternal) return;
+        if (mutations.every((m) => isInternalTarget(m.target))) return;
+        maybeLoadReBatchIfPresent();
+        if (P3H.embookReTbe && typeof P3H.embookReTbe.scheduleSync === 'function') {
+          P3H.embookReTbe.scheduleSync();
+        }
+        if (
+          !state.currentTable &&
+          mutations.every((m) => {
+            const t = m.target;
+            return (
+              isInternalTarget(t) ||
+              Boolean(t && t.closest && t.closest('#pt-specifications, #pt-slide-left, #pt-slide-right'))
+            );
+          })
+        ) {
+          return;
+        }
         if (timer) clearTimeout(timer);
         timer = setTimeout(attachToWorksTableIfPresent, 180);
       });
@@ -3009,12 +3441,18 @@
     matchesFilter,
     isFullyManuallyArchived,
     computeActivityPeriodProgress,
+    getAllTableRowsMeta,
     getTargetedQueueRows,
     formatScanProgressMessage,
+    renderVisibleRowBadges,
+    updateToolbarUI,
     renderProjectDetailsCard,
     renderComponentCardsHtml,
     renderWorkRowBadgesHtml,
     scrollWorksTableToTop,
+    ensureRegisterLoaded,
+    ensureReBatchLoaded,
+    ensureEmbookReTbeLoaded,
   });
 
   P3H.overlay = overlayApi;

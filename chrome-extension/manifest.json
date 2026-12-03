@@ -25,13 +25,27 @@
         "overlay.css"
       ],
       "js": [
-        "db.js",
+        "shared.js",
+        "db-client.js",
+        "work-analyzer.js",
         "extractor.js",
-        "register.js",
-        "re-batch.js",
         "overlay.js"
       ],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "register.js",
+        "re-batch.js",
+        "embook-re-tbe.js",
+        "embook-extra-items.js"
+      ],
+      "matches": [
+        "https://price3.kerala.gov.in/*"
+      ],
+      "use_dynamic_url": true
     }
   ]
 }

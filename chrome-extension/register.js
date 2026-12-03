@@ -12,6 +12,18 @@
 (function (globalScope) {
   'use strict';
 
+  function getShared() {
+    if (globalScope.__P3H__ && globalScope.__P3H__.shared) return globalScope.__P3H__.shared;
+    if (typeof require === 'function') {
+      try {
+        return require('./shared.js');
+      } catch (_e) {
+        return null;
+      }
+    }
+    return null;
+  }
+
   function getExtractor() {
     if (globalScope.__P3H__ && globalScope.__P3H__.extractor) return globalScope.__P3H__.extractor;
     if (typeof require === 'function') return require('./extractor.js');
@@ -25,6 +37,8 @@
   }
 
   function escapeHtml(str) {
+    const shared = getShared();
+    if (shared && typeof shared.escapeHtml === 'function') return shared.escapeHtml(str);
     const db = getDb();
     if (db && typeof db.escapeHtml === 'function') return db.escapeHtml(str);
     return String(str == null ? '' : str)
@@ -36,6 +50,8 @@
   }
 
   function csvEscape(v) {
+    const shared = getShared();
+    if (shared && typeof shared.csvEscape === 'function') return shared.csvEscape(v);
     const db = getDb();
     if (db && typeof db.csvEscape === 'function') return db.csvEscape(v);
     const raw = String(v == null ? '' : v);
@@ -75,7 +91,8 @@
     return out;
   }
 
-  const WORK_STATUS_PRESETS = [
+  const sharedInit = getShared();
+  const WORK_STATUS_PRESETS = (sharedInit && sharedInit.WORK_STATUS_PRESETS) || [
     'Not Started',
     'Site Handed Over',
     'In Progress',
@@ -161,7 +178,10 @@
       defaultVisible: true,
       getValue: (r) => r.asNoDateText || '',
       getSortValue: (r, ext) => {
-        const iso = ext.toIsoDate(r.asDate);
+        const iso =
+          r && r._isoDates && Object.hasOwn(r._isoDates, 'asDate')
+            ? r._isoDates.asDate
+            : ext.toIsoDate(r.asDate);
         if (iso) return iso;
         return r.asNo ? '9999-00-00-' + r.asNo : null;
       },
@@ -174,7 +194,10 @@
       defaultVisible: true,
       getValue: (r) => r.tsNoDateText || '',
       getSortValue: (r, ext) => {
-        const iso = ext.toIsoDate(r.tsDate);
+        const iso =
+          r && r._isoDates && Object.hasOwn(r._isoDates, 'tsDate')
+            ? r._isoDates.tsDate
+            : ext.toIsoDate(r.tsDate);
         if (iso) return iso;
         return r.tsNo ? '9999-00-00-' + r.tsNo : null;
       },
@@ -187,7 +210,10 @@
       defaultVisible: true,
       getValue: (r) => r.agreementNoDateText || '',
       getSortValue: (r, ext) => {
-        const iso = ext.toIsoDate(r.agreementDate);
+        const iso =
+          r && r._isoDates && Object.hasOwn(r._isoDates, 'agreementDate')
+            ? r._isoDates.agreementDate
+            : ext.toIsoDate(r.agreementDate);
         if (iso) return iso;
         return r.agreementNo ? '9999-00-00-' + r.agreementNo : null;
       },
@@ -620,6 +646,54 @@
       .toLowerCase();
   }
 
+  const DATE_INDEX_FIELDS = [
+    'agreementDate',
+    'shoDate',
+    'completionDate',
+    'extendedCompletionDate',
+    'actualCompletionDate',
+    'asDate',
+    'tsDate',
+    'contractorSignedDate',
+  ];
+
+  function buildConstituencySet(row) {
+    const set = new Set();
+    const addStr = (val) => {
+      if (!val) return;
+      const parts = String(val).split(',');
+      for (let i = 0; i < parts.length; i++) {
+        const trimmed = parts[i].trim();
+        if (trimmed) set.add(trimmed);
+      }
+    };
+    addStr(row && row.constituency);
+    if (row && !row.isActivityRow && Array.isArray(row.activityRows)) {
+      for (let i = 0; i < row.activityRows.length; i++) {
+        addStr(row.activityRows[i].constituency);
+      }
+    }
+    return set;
+  }
+
+  function buildIsoDatesIndex(row, ext) {
+    const map = Object.create(null);
+    for (let i = 0; i < DATE_INDEX_FIELDS.length; i++) {
+      const field = DATE_INDEX_FIELDS[i];
+      const raw = row && row[field];
+      map[field] = raw ? ext.toIsoDate(raw) || '' : '';
+    }
+    return map;
+  }
+
+  function applyPrecomputedRowIndexes(row, ext) {
+    if (!row) return row;
+    row._searchHaystack = computeRowHaystack(row);
+    row._isoDates = buildIsoDatesIndex(row, ext);
+    row._constituencySet = buildConstituencySet(row);
+    return row;
+  }
+
   function buildActivitySubRow(
     workRecord,
     act,
@@ -836,8 +910,7 @@
       mbookStatus: act.mbookStatus || '',
       wcaStage: act.wcaStage || '',
     };
-    rowObj._searchHaystack = computeRowHaystack(rowObj);
-    return rowObj;
+    return applyPrecomputedRowIndexes(rowObj, ext);
   }
 
   function buildRegisterRow(workRecord, index, referenceTodayDmy) {
@@ -1169,8 +1242,7 @@
       hasDetails: Boolean(pd.fetchedAt),
       isIncomplete: missingInfo.isIncomplete,
     };
-    rowObj._searchHaystack = computeRowHaystack(rowObj);
-    return rowObj;
+    return applyPrecomputedRowIndexes(rowObj, ext);
   }
 
   /**
@@ -1180,6 +1252,7 @@
    * - If Composite Final Bill is NOT generated: keep each active composite component, omit empty Composite Final shell
    */
   function buildActivityRegisterRows(rawWorks, scope, referenceTodayDmy) {
+    const ext = getExtractor();
     const mode = scope || 'active';
     const out = [];
 
@@ -1203,7 +1276,7 @@
             isFinalized: Boolean(parent.isFullyFinalized),
             _rowIndex: out.length + 1,
           };
-          fallbackRow._searchHaystack = computeRowHaystack(fallbackRow);
+          applyPrecomputedRowIndexes(fallbackRow, ext);
           out.push(fallbackRow);
         }
         return;
@@ -1258,7 +1331,7 @@
             : '',
           _rowIndex: out.length + 1,
         };
-        rowItem._searchHaystack = computeRowHaystack(rowItem);
+        applyPrecomputedRowIndexes(rowItem, ext);
         out.push(rowItem);
       });
     });
@@ -1302,6 +1375,9 @@
     const lacFilters = normalizeFilterList(f.constituency);
     const contractorFilters = normalizeFilterList(f.contractor);
     const schedFilters = normalizeFilterList(f.scheduleStatus);
+    const actFilterSet = actFilters.length > 0 ? new Set(actFilters) : null;
+    const contractorFilterSet = contractorFilters.length > 0 ? new Set(contractorFilters) : null;
+    const schedFilterSet = schedFilters.length > 0 ? new Set(schedFilters) : null;
     const openMbook75 = Boolean(f.openMbook75);
     const hideExcluded = Boolean(f.hideExcluded);
     const excludedSet =
@@ -1335,58 +1411,48 @@
         return false;
       }
 
-      if (actFilters.length > 0) {
+      if (actFilterSet) {
         if (r.isActivityRow) {
-          if (!actFilters.includes(r.activityName)) return false;
+          if (!actFilterSet.has(r.activityName)) return false;
         } else if (
           !r.activityNamesList ||
-          !actFilters.some((a) => r.activityNamesList.includes(a))
+          !r.activityNamesList.some((a) => actFilterSet.has(a))
         ) {
           return false;
         }
       }
 
       if (lacFilters.length > 0) {
-        const lacSetForRow = new Set(
-          String(r.constituency || '')
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean)
-        );
-        if (!r.isActivityRow && Array.isArray(r.activityRows)) {
-          r.activityRows.forEach((ar) => {
-            String(ar.constituency || '')
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean)
-              .forEach((l) => lacSetForRow.add(l));
-          });
-        }
+        const lacSetForRow =
+          r._constituencySet instanceof Set ? r._constituencySet : buildConstituencySet(r);
         if (!lacFilters.some((lac) => lacSetForRow.has(lac))) return false;
       }
 
-      if (contractorFilters.length > 0) {
-        const matchParent = contractorFilters.includes(r.contractorName);
-        const matchChild = (r.activityRows || []).some((a) =>
-          contractorFilters.includes(a.contractorName)
-        );
+      if (contractorFilterSet) {
+        const matchParent = contractorFilterSet.has(r.contractorName);
+        const matchChild =
+          !matchParent &&
+          (r.activityRows || []).some((a) => contractorFilterSet.has(a.contractorName));
         if (!matchParent && !matchChild) return false;
       }
 
-      if (schedFilters.length > 0) {
+      if (schedFilterSet) {
         if (!r.isActivityRow && r.hasSplitActivityDetails) {
           const children = (r.activityRows || []).filter((a) => !a.isManuallyArchived);
-          const matchChild = children.some((a) => schedFilters.includes(a.scheduleStatusKey));
-          if (!schedFilters.includes(r.scheduleStatusKey) && !matchChild) return false;
-        } else if (!schedFilters.includes(r.scheduleStatusKey)) {
+          const matchChild = children.some((a) => schedFilterSet.has(a.scheduleStatusKey));
+          if (!schedFilterSet.has(r.scheduleStatusKey) && !matchChild) return false;
+        } else if (!schedFilterSet.has(r.scheduleStatusKey)) {
           return false;
         }
       }
 
       if (dateFrom || dateTo) {
         const matchesDateRange = (item) => {
-          const rawDate = (item && item[dateField]) || '';
-          const iso = ext.toIsoDate(rawDate);
+          if (!item) return false;
+          const iso =
+            item._isoDates && Object.hasOwn(item._isoDates, dateField)
+              ? item._isoDates[dateField]
+              : ext.toIsoDate(item[dateField] || '');
           if (!iso) return false;
           if (dateFrom && iso < dateFrom) return false;
           if (dateTo && iso > dateTo) return false;
@@ -1418,11 +1484,14 @@
 
     const getComparable = (row) => {
       if (typeof col.getSortValue === 'function') return col.getSortValue(row, ext);
-      const val = col.getValue(row);
       if (col.type === 'date') {
-        const iso = ext.toIsoDate(val);
+        if (row && row._isoDates && Object.hasOwn(row._isoDates, col.key)) {
+          return row._isoDates[col.key] || null;
+        }
+        const iso = ext.toIsoDate(col.getValue(row));
         return iso || null;
       }
+      const val = col.getValue(row);
       if (col.type === 'money' || col.type === 'number') {
         return typeof val === 'number' && Number.isFinite(val) ? val : null;
       }
@@ -1974,6 +2043,7 @@
 
   let filterSaveTimer = null;
   let titleSaveTimer = null;
+  let titleDebounceTimer = null;
   let searchDebounceTimer = null;
   let globalListenersBound = false;
 
@@ -2514,8 +2584,12 @@
     const titleInp = modal.querySelector('#p3h-reg-report-title');
     if (titleInp) {
       titleInp.addEventListener('input', () => {
-        regState.reportTitle = titleInp.value;
-        saveReportTitlePreference(false);
+        if (titleDebounceTimer) clearTimeout(titleDebounceTimer);
+        titleDebounceTimer = setTimeout(() => {
+          titleDebounceTimer = null;
+          regState.reportTitle = titleInp.value;
+          saveReportTitlePreference(true);
+        }, 150);
       });
     }
 
@@ -2616,6 +2690,58 @@
 
     const theadEl = modal.querySelector('#p3h-reg-thead');
     const tbodyEl = modal.querySelector('#p3h-reg-tbody');
+    const kpiEl = modal.querySelector('#p3h-reg-kpis');
+    const pagEl = modal.querySelector('#p3h-reg-pagination');
+
+    if (kpiEl) {
+      kpiEl.addEventListener('click', (e) => {
+        const incAllBtn = e.target.closest('#p3h-reg-include-all-btn');
+        if (!incAllBtn || !kpiEl.contains(incAllBtn)) return;
+        regState.excludedKeys.clear();
+        regState.hideExcluded = false;
+        applyFilterSortAndRender();
+      });
+      kpiEl.addEventListener('change', (e) => {
+        const target = e.target;
+        if (!target || target.id !== 'p3h-reg-hide-excl-chk') return;
+        regState.hideExcluded = target.checked;
+        regState.page = 1;
+        applyFilterSortAndRender();
+      });
+    }
+
+    if (pagEl) {
+      pagEl.addEventListener('click', (e) => {
+        const psBtn = e.target.closest('[data-reg-ps]');
+        if (psBtn && pagEl.contains(psBtn)) {
+          regState.pageSize = parseInt(psBtn.getAttribute('data-reg-ps'), 10) || 50;
+          regState.page = 1;
+          savePageSizePreference();
+          renderTableAndPagination();
+          return;
+        }
+        const prevBtn = e.target.closest('#p3h-reg-prev');
+        if (prevBtn && pagEl.contains(prevBtn)) {
+          if (regState.page > 1) {
+            regState.page--;
+            renderTableAndPagination();
+          }
+          return;
+        }
+        const nextBtn = e.target.closest('#p3h-reg-next');
+        if (nextBtn && pagEl.contains(nextBtn)) {
+          const totalPages = Math.max(
+            1,
+            Math.ceil((regState.sortedRows || []).length / regState.pageSize)
+          );
+          if (regState.page < totalPages) {
+            regState.page++;
+            renderTableAndPagination();
+          }
+        }
+      });
+    }
+
     if (theadEl) {
       let dragThKey = '';
       theadEl.addEventListener('change', (e) => {
@@ -2638,8 +2764,18 @@
         if (regState.hideExcluded) {
           applyFilterSortAndRender();
         } else {
+          if (tbodyEl) {
+            tbodyEl.querySelectorAll('tr').forEach((tr) => {
+              const chk = tr.querySelector('.p3h-row-inc-chk');
+              if (!chk) return;
+              const k = chk.getAttribute('data-inc-key') || tr.getAttribute('data-row-key') || '';
+              const isExcl = Boolean(k && regState.excludedKeys.has(k));
+              chk.checked = !isExcl;
+              tr.classList.toggle('p3h-row-excluded', isExcl);
+            });
+          }
           renderKpis();
-          renderTableAndPagination();
+          syncSelectAllCheckboxState(tbodyEl, theadEl);
         }
       });
 
@@ -2708,14 +2844,15 @@
         const target = e.target;
         if (!target) return;
         if (target.classList && target.classList.contains('p3h-row-inc-chk')) {
-          const k = target.getAttribute('data-inc-key');
+          const tr = target.closest('tr');
+          const k =
+            target.getAttribute('data-inc-key') || (tr && tr.getAttribute('data-row-key')) || '';
           if (!k) return;
           if (target.checked) regState.excludedKeys.delete(k);
           else regState.excludedKeys.add(k);
           if (regState.hideExcluded) {
             applyFilterSortAndRender();
           } else {
-            const tr = target.closest('tr');
             if (tr) tr.classList.toggle('p3h-row-excluded', !target.checked);
             renderKpis();
             syncSelectAllCheckboxState(tbodyEl, theadEl);
@@ -2764,10 +2901,55 @@
         const toggleBtn = e.target.closest('[data-toggle-act]');
         if (toggleBtn && tbodyEl.contains(toggleBtn)) {
           const fid = toggleBtn.getAttribute('data-toggle-act');
-          if (regState.expandedIds.has(fid)) regState.expandedIds.delete(fid);
-          else regState.expandedIds.add(fid);
+          const willExpand = !regState.expandedIds.has(fid);
+          if (willExpand) regState.expandedIds.add(fid);
+          else regState.expandedIds.delete(fid);
+          toggleBtn.textContent = (toggleBtn.textContent || '').replace(
+            /^[▸▾]\s*/,
+            willExpand ? '▾ ' : '▸ '
+          );
           syncExpandAllButtonLabel(modal);
-          renderTableAndPagination();
+
+          const parentTr = toggleBtn.closest('tr');
+          if (parentTr) {
+            let sib = parentTr.nextElementSibling;
+            while (
+              sib &&
+              sib.classList &&
+              sib.classList.contains('p3h-activity-row') &&
+              sib.getAttribute('data-parent-file-id') === fid
+            ) {
+              const next = sib.nextElementSibling;
+              sib.remove();
+              sib = next;
+            }
+            if (willExpand) {
+              const parentRow = (regState.sortedRows || []).find(
+                (r) => String(r.fileId) === String(fid)
+              );
+              if (parentRow && (parentRow.activityRows || []).length > 0) {
+                const cols = getEffectiveColumnsForView(
+                  regState.visibleColumns,
+                  regState.viewMode,
+                  regState.scope
+                );
+                const colObjs = cols
+                  .map((k) => (Object.hasOwn(COLUMN_MAP, k) ? COLUMN_MAP[k] : null))
+                  .filter(Boolean);
+                const childHtml = renderChildRowsHtml(parentRow, colObjs);
+                if (childHtml) {
+                  if (typeof parentTr.insertAdjacentHTML === 'function') {
+                    parentTr.insertAdjacentHTML('afterend', childHtml);
+                  } else if (parentTr.parentNode) {
+                    const tmp = document.createElement('tbody');
+                    tmp.innerHTML = childHtml;
+                    const ref = parentTr.nextSibling;
+                    [...tmp.children].forEach((node) => parentTr.parentNode.insertBefore(node, ref));
+                  }
+                }
+              }
+            }
+          }
           return;
         }
         const extBtn = e.target.closest('[data-edit-ext]');
@@ -3334,23 +3516,6 @@
       <span><strong>M-Book Closed (No Final):</strong> ${mbookClosedCount}</span>
       ${exclControls}
     `;
-
-    const incAllBtn = kpiEl.querySelector('#p3h-reg-include-all-btn');
-    if (incAllBtn) {
-      incAllBtn.onclick = () => {
-        regState.excludedKeys.clear();
-        regState.hideExcluded = false;
-        applyFilterSortAndRender();
-      };
-    }
-    const hideChk = kpiEl.querySelector('#p3h-reg-hide-excl-chk');
-    if (hideChk) {
-      hideChk.onchange = () => {
-        regState.hideExcluded = hideChk.checked;
-        regState.page = 1;
-        applyFilterSortAndRender();
-      };
-    }
   }
 
   function patchWorkInRegRows(updated) {
@@ -4021,6 +4186,27 @@
     selAllChk.checked = allFilteredSelected;
   }
 
+  function renderChildRowsHtml(parentRow, colObjs) {
+    if (!parentRow || (parentRow.activityRows || []).length === 0) return '';
+    const children = getFilteredActivityRows(parentRow, regState.filters.activity);
+    if (children.length === 0) return '';
+    const parentFidAttr = escapeHtml(parentRow.fileId || '');
+    return children
+      .map((sub) => {
+        const subExcl = Boolean(sub.rowKey && regState.excludedKeys.has(sub.rowKey));
+        const subKeyAttr = escapeHtml(sub.rowKey || '');
+        const subChkTd = `<td class="p3h-chk-col"><input type="checkbox" class="p3h-row-inc-chk" data-inc-key="${subKeyAttr}" ${
+          subExcl ? '' : 'checked'
+        } title="Include activity in report" /></td>`;
+        const subTds = colObjs.map((col) => renderTableCell(col, sub, '', true)).join('');
+        const subActTd = renderActionCellHtml(sub);
+        return `<tr class="p3h-activity-row${
+          subExcl ? ' p3h-row-excluded' : ''
+        }" data-row-key="${subKeyAttr}" data-parent-file-id="${parentFidAttr}">${subChkTd}${subTds}${subActTd}</tr>`;
+      })
+      .join('');
+  }
+
   function renderTableAndPagination() {
     const thead = document.getElementById('p3h-reg-thead');
     const tbody = document.getElementById('p3h-reg-tbody');
@@ -4039,7 +4225,9 @@
       regState.sortedRows.length > 0 &&
       regState.sortedRows.every((r) => !(r.rowKey && regState.excludedKeys.has(r.rowKey)));
 
-    thead.innerHTML = `<tr>
+    const headSig = `${cols.join(',')}|${regState.sortKey}|${regState.sortDir}`;
+    if (thead._p3hHeadSig !== headSig) {
+      thead.innerHTML = `<tr>
       <th class="p3h-chk-col" title="Include / Exclude from Report">
         <input type="checkbox" id="p3h-reg-select-all" ${allFilteredSelected ? 'checked' : ''} />
       </th>
@@ -4057,6 +4245,8 @@
         .join('')}
       <th>Action</th>
     </tr>`;
+      thead._p3hHeadSig = headSig;
+    }
 
     const total = regState.sortedRows.length;
     const totalPages = Math.max(1, Math.ceil(total / regState.pageSize));
@@ -4073,33 +4263,23 @@
       pageRows.forEach((row, i) => {
         const globalIdx = startIdx + i + 1;
         const isExcl = Boolean(row.rowKey && regState.excludedKeys.has(row.rowKey));
-        const chkTd = `<td class="p3h-chk-col"><input type="checkbox" class="p3h-row-inc-chk" data-inc-key="${escapeHtml(
-          row.rowKey || ''
-        )}" ${isExcl ? '' : 'checked'} title="Include in generated CSV / PDF report" /></td>`;
+        const rowKeyAttr = escapeHtml(row.rowKey || '');
+        const fileIdAttr = escapeHtml(row.fileId || '');
+        const chkTd = `<td class="p3h-chk-col"><input type="checkbox" class="p3h-row-inc-chk" data-inc-key="${rowKeyAttr}" ${
+          isExcl ? '' : 'checked'
+        } title="Include in generated CSV / PDF report" /></td>`;
         const parentTds = colObjs.map((col) => renderTableCell(col, row, globalIdx, false)).join('');
         const actTd = renderActionCellHtml(row);
         rowHtmlList.push(
-          `<tr class="${isExcl ? 'p3h-row-excluded' : ''}">${chkTd}${parentTds}${actTd}</tr>`
+          `<tr class="${isExcl ? 'p3h-row-excluded' : ''}" data-row-key="${rowKeyAttr}" data-file-id="${fileIdAttr}">${chkTd}${parentTds}${actTd}</tr>`
         );
 
         const showChildren =
           regState.viewMode === 'file' &&
           (regState.expandedIds.has(row.fileId) || hasActFilter);
         if (showChildren && (row.activityRows || []).length > 0) {
-          const children = getFilteredActivityRows(row, regState.filters.activity);
-          children.forEach((sub) => {
-            const subExcl = Boolean(sub.rowKey && regState.excludedKeys.has(sub.rowKey));
-            const subChkTd = `<td class="p3h-chk-col"><input type="checkbox" class="p3h-row-inc-chk" data-inc-key="${escapeHtml(
-              sub.rowKey || ''
-            )}" ${subExcl ? '' : 'checked'} title="Include activity in report" /></td>`;
-            const subTds = colObjs.map((col) => renderTableCell(col, sub, '', true)).join('');
-            const subActTd = renderActionCellHtml(sub);
-            rowHtmlList.push(
-              `<tr class="p3h-activity-row${
-                subExcl ? ' p3h-row-excluded' : ''
-              }">${subChkTd}${subTds}${subActTd}</tr>`
-            );
-          });
+          const childHtml = renderChildRowsHtml(row, colObjs);
+          if (childHtml) rowHtmlList.push(childHtml);
         }
       });
       tbody.innerHTML = rowHtmlList.join('');
@@ -4128,33 +4308,6 @@
         }>Next</button>
       </div>
     `;
-
-    pagEl.querySelectorAll('[data-reg-ps]').forEach((b) => {
-      b.onclick = () => {
-        regState.pageSize = parseInt(b.getAttribute('data-reg-ps'), 10) || 50;
-        regState.page = 1;
-        savePageSizePreference();
-        renderTableAndPagination();
-      };
-    });
-    const prevBtn = pagEl.querySelector('#p3h-reg-prev');
-    const nextBtn = pagEl.querySelector('#p3h-reg-next');
-    if (prevBtn) {
-      prevBtn.onclick = () => {
-        if (regState.page > 1) {
-          regState.page--;
-          renderTableAndPagination();
-        }
-      };
-    }
-    if (nextBtn) {
-      nextBtn.onclick = () => {
-        if (regState.page < totalPages) {
-          regState.page++;
-          renderTableAndPagination();
-        }
-      };
-    }
   }
 
   function describeActiveFilters() {
@@ -4211,12 +4364,18 @@
 
   function mountReportHtmlIntoDocument(targetDoc, html) {
     if (!targetDoc) return;
-    const parsed = new DOMParser().parseFromString(html, 'text/html');
-    const importedRoot = targetDoc.importNode(parsed.documentElement, true);
-    if (targetDoc.documentElement) {
-      targetDoc.replaceChild(importedRoot, targetDoc.documentElement);
-    } else {
-      targetDoc.appendChild(importedRoot);
+    const str = String(html || '');
+    const headMatch = str.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+    const bodyMatch = str.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    if (targetDoc.head && targetDoc.body && headMatch && bodyMatch) {
+      targetDoc.head.innerHTML = headMatch[1];
+      targetDoc.body.innerHTML = bodyMatch[1];
+    } else if (targetDoc.documentElement) {
+      const inner = str
+        .replace(/^\s*<!doctype[^>]*>/i, '')
+        .replace(/^\s*<html[^>]*>/i, '')
+        .replace(/<\/html>\s*$/i, '');
+      targetDoc.documentElement.innerHTML = inner;
     }
     const printBtn = targetDoc.getElementById('p3h-report-print-btn');
     if (printBtn && targetDoc.defaultView) {

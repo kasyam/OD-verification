@@ -14,13 +14,17 @@
   const EXTRACTOR_VERSION = 3;
 
   const DB_NAME = 'p3h_price_db';
-  const DB_VERSION = 5;
+  const DB_VERSION = 6;
   const ARCHIVE_RECONCILE_VERSION = 2;
   const STORE_ACTIVE = 'active_works';
   const STORE_ARCHIVED = 'archived_works';
   const STORE_SETTINGS = 'settings';
   const STORE_RE_CACHE = 're_helper_cache';
+  const STORE_CATALOG_CACHE = 'catalog_cache';
+  const RE_LRU_META_KEY = 'reHelperLruMeta';
+  const CATALOG_LRU_META_KEY = 'catalogCacheLruMeta';
   const MAX_RE_CACHE_PROJECTS = 5;
+  const MAX_CATALOG_CACHE_ENTRIES = 50;
   const MAX_PROGRESS_HISTORY = 200;
   const MAX_TEXT_LEN = 500;
   const BATCH_CHUNK_SIZE = 250;
@@ -67,7 +71,22 @@
     });
   }
 
+  const _cjsShared = (() => {
+    if (typeof require !== 'function') return null;
+    try {
+      return require('./shared.js');
+    } catch (_e) {
+      return null;
+    }
+  })();
+
+  function getShared() {
+    return (globalScope.__P3H__ && globalScope.__P3H__.shared) || _cjsShared;
+  }
+
   function isSafeKey(k) {
+    const shared = getShared();
+    if (shared && typeof shared.isSafeKey === 'function') return shared.isSafeKey(k);
     const s = String(k === null || k === undefined ? '' : k).trim();
     return Boolean(s && s !== '__proto__' && s !== 'constructor' && s !== 'prototype');
   }
@@ -100,6 +119,8 @@
   }
 
   function escapeHtml(str) {
+    const shared = getShared();
+    if (shared && typeof shared.escapeHtml === 'function') return shared.escapeHtml(str);
     return String(str === null || str === undefined ? '' : str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
@@ -109,6 +130,8 @@
   }
 
   function csvEscape(val) {
+    const shared = getShared();
+    if (shared && typeof shared.csvEscape === 'function') return shared.csvEscape(val);
     const raw = String(val === null || val === undefined ? '' : val);
     const safe =
       typeof val !== 'number' && /^[\t\r ]*[=+\-@]/.test(raw) ? "'" + raw : raw;
@@ -617,9 +640,15 @@
     if (!pd || !pd.fetchedAt) return false;
     if (!pd.extractorVersion || pd.extractorVersion < EXTRACTOR_VERSION) return false;
 
-    const ext = globalScope.__P3H__ && globalScope.__P3H__.extractor;
-    if (ext && typeof ext.getMissingFields === 'function') {
-      const mf = ext.getMissingFields(workRecord, summary);
+    const p3h = globalScope.__P3H__;
+    const analyzer =
+      p3h && p3h.workAnalyzer && typeof p3h.workAnalyzer.getMissingFields === 'function'
+        ? p3h.workAnalyzer
+        : p3h && p3h.extractor && typeof p3h.extractor.getMissingFields === 'function'
+        ? p3h.extractor
+        : null;
+    if (analyzer) {
+      const mf = analyzer.getMissingFields(workRecord, summary);
       if (mf && mf.isIncomplete) return false;
     } else {
       const ctrName = pd.contractor && pd.contractor.name ? String(pd.contractor.name).trim() : '';
@@ -999,6 +1028,10 @@
           reStore.createIndex('reEstId', 'reEstId', { unique: false });
           reStore.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
         }
+        if (!db.objectStoreNames.contains(STORE_CATALOG_CACHE)) {
+          const catStore = db.createObjectStore(STORE_CATALOG_CACHE, { keyPath: 'cacheKey' });
+          catStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+        }
       };
       req.onblocked = () => {
         dbPromise = null;
@@ -1069,12 +1102,20 @@
 
   function resolveAnalyzeFn(analyzeFn) {
     if (typeof analyzeFn === 'function') return analyzeFn;
+    const p3h = globalScope.__P3H__;
     if (
-      globalScope.__P3H__ &&
-      globalScope.__P3H__.extractor &&
-      typeof globalScope.__P3H__.extractor.analyzeWorkRecord === 'function'
+      p3h &&
+      p3h.workAnalyzer &&
+      typeof p3h.workAnalyzer.analyzeWorkRecord === 'function'
     ) {
-      return globalScope.__P3H__.extractor.analyzeWorkRecord;
+      return p3h.workAnalyzer.analyzeWorkRecord;
+    }
+    if (
+      p3h &&
+      p3h.extractor &&
+      typeof p3h.extractor.analyzeWorkRecord === 'function'
+    ) {
+      return p3h.extractor.analyzeWorkRecord;
     }
     return null;
   }
@@ -1150,7 +1191,10 @@
 
     if (mode === 'active') {
       const tx = db.transaction(STORE_ACTIVE, 'readonly');
-      const activeList = (await reqToPromise(tx.objectStore(STORE_ACTIVE).getAll())) || [];
+      const activeList =
+        (await reqToPromise(
+          tx.objectStore(STORE_ACTIVE).index('isManuallyArchivedIdx').getAll(0)
+        )) || [];
       return activeList.filter((r) => !r.isManuallyArchived);
     }
     if (mode === 'archived') {
@@ -1163,7 +1207,10 @@
         return [...(activeList || []), ...(archivedList || [])];
       }
       const tx = db.transaction(STORE_ARCHIVED, 'readonly');
-      const archivedList = (await reqToPromise(tx.objectStore(STORE_ARCHIVED).getAll())) || [];
+      const archivedList =
+        (await reqToPromise(
+          tx.objectStore(STORE_ARCHIVED).index('isManuallyArchivedIdx').getAll(0)
+        )) || [];
       return archivedList.filter((r) => !r.isManuallyArchived);
     }
     if (mode === 'manually_archived') {
@@ -1206,10 +1253,10 @@
 
     if (archived) {
       archivedStore.put(prepared);
-      activeStore.delete(prepared.fileId);
+      if (existingAct) activeStore.delete(prepared.fileId);
     } else {
       activeStore.put(prepared);
-      archivedStore.delete(prepared.fileId);
+      if (existingArch) archivedStore.delete(prepared.fileId);
     }
     tx.objectStore(STORE_SETTINGS).put({
       key: 'lastUpdatedAt',
@@ -1266,7 +1313,21 @@
     }
 
     const resolver = resolveAnalyzeFn(opts.analyzeFn);
-    const summary = resolver ? resolver(updatedBase) : null;
+    const hasExistingSummary = Boolean(
+      (existing.categoryKey && existing.categoryKey !== 'unscanned') ||
+        existing.statusCategory ||
+        existing.billCategory
+    );
+    const canSkipAnalysis = !opts.reevaluateStore && hasExistingSummary;
+    const summary = canSkipAnalysis
+      ? {
+          categoryKey: existing.categoryKey,
+          isFullyManuallyArchived: Boolean(existing.isManuallyArchived),
+          hasAnyManualArchive: Boolean(existing.hasManualArchive),
+        }
+      : resolver
+      ? resolver(updatedBase)
+      : null;
     const shouldReevalStore = Boolean(opts.reevaluateStore && summary);
     const shouldArchive = shouldReevalStore
       ? isWorkArchivable(updatedBase, summary)
@@ -1275,10 +1336,10 @@
 
     if (shouldArchive) {
       archivedStore.put(prepared);
-      activeStore.delete(id);
+      if (existingAct) activeStore.delete(id);
     } else {
       activeStore.put(prepared);
-      archivedStore.delete(id);
+      if (existingArch) archivedStore.delete(id);
     }
     tx.objectStore(STORE_SETTINGS).put({
       key: 'lastUpdatedAt',
@@ -1508,13 +1569,10 @@
       }
 
       const db = await openDb();
-      const tx = db.transaction([STORE_ACTIVE, STORE_ARCHIVED, STORE_SETTINGS], 'readwrite');
-      const activeStore = tx.objectStore(STORE_ACTIVE);
-      const archivedStore = tx.objectStore(STORE_ARCHIVED);
-
+      const roTx = db.transaction([STORE_ACTIVE, STORE_ARCHIVED], 'readonly');
       const [actList, archList] = await Promise.all([
-        reqToPromise(activeStore.getAll()),
-        reqToPromise(archivedStore.getAll()),
+        reqToPromise(roTx.objectStore(STORE_ACTIVE).getAll()),
+        reqToPromise(roTx.objectStore(STORE_ARCHIVED).getAll()),
       ]);
 
       const actMap = new Map();
@@ -1530,6 +1588,7 @@
       let reconciled = 0;
       let movedToActive = 0;
       let movedToArchived = 0;
+      const mutations = [];
 
       allIds.forEach((id) => {
         const actRec = actMap.get(id) || null;
@@ -1554,28 +1613,50 @@
 
         if (changed) {
           if (shouldBeArchived) {
-            archivedStore.put(prepared);
-            if (!wasInArchived || inBoth) {
-              activeStore.delete(id);
-              if (!wasInArchived) movedToArchived++;
-            }
-          } else {
-            activeStore.put(prepared);
-            if (wasInArchived) {
-              archivedStore.delete(id);
-              movedToActive++;
-            }
+            if (!wasInArchived) movedToArchived++;
+          } else if (wasInArchived) {
+            movedToActive++;
           }
+          mutations.push({ id, prepared, shouldBeArchived, wasInArchived, inBoth });
           reconciled++;
         }
       });
 
-      tx.objectStore(STORE_SETTINGS).put({
-        key: 'archive_reconcile_version',
-        value: ARCHIVE_RECONCILE_VERSION,
-        updatedAt: new Date().toISOString(),
-      });
-      await txDone(tx);
+      if (mutations.length > 0) {
+        const rwTx = db.transaction([STORE_ACTIVE, STORE_ARCHIVED, STORE_SETTINGS], 'readwrite');
+        const rwDone = txDone(rwTx);
+        const activeStore = rwTx.objectStore(STORE_ACTIVE);
+        const archivedStore = rwTx.objectStore(STORE_ARCHIVED);
+        for (let i = 0; i < mutations.length; i++) {
+          const m = mutations[i];
+          if (m.shouldBeArchived) {
+            archivedStore.put(m.prepared);
+            if (!m.wasInArchived || m.inBoth) {
+              activeStore.delete(m.id);
+            }
+          } else {
+            activeStore.put(m.prepared);
+            if (m.wasInArchived) {
+              archivedStore.delete(m.id);
+            }
+          }
+        }
+        rwTx.objectStore(STORE_SETTINGS).put({
+          key: 'archive_reconcile_version',
+          value: ARCHIVE_RECONCILE_VERSION,
+          updatedAt: new Date().toISOString(),
+        });
+        await rwDone;
+      } else {
+        const settingsTx = db.transaction(STORE_SETTINGS, 'readwrite');
+        const settingsDone = txDone(settingsTx);
+        settingsTx.objectStore(STORE_SETTINGS).put({
+          key: 'archive_reconcile_version',
+          value: ARCHIVE_RECONCILE_VERSION,
+          updatedAt: new Date().toISOString(),
+        });
+        await settingsDone;
+      }
       return { reconciled, movedToActive, movedToArchived };
     } catch (err) {
       console.warn('[P3H] Archive reconciliation warning:', err);
@@ -1640,12 +1721,16 @@
       const archivedStore = tx.objectStore(STORE_ARCHIVED);
 
       const existingMap = new Map();
+      const existingActIds = new Set();
+      const existingArchIds = new Set();
       await Promise.all(
         uniqueIds.map(async (id) => {
           const [a, r] = await Promise.all([
             reqToPromise(activeStore.get(id)),
             reqToPromise(archivedStore.get(id)),
           ]);
+          if (a) existingActIds.add(id);
+          if (r) existingArchIds.add(id);
           if (r || a) existingMap.set(id, r || a);
         })
       );
@@ -1666,11 +1751,19 @@
 
         if (archived) {
           archivedStore.put(prepared);
-          activeStore.delete(id);
+          existingArchIds.add(id);
+          if (existingActIds.has(id)) {
+            activeStore.delete(id);
+            existingActIds.delete(id);
+          }
           archivedPlaced++;
         } else {
           activeStore.put(prepared);
-          archivedStore.delete(id);
+          existingActIds.add(id);
+          if (existingArchIds.has(id)) {
+            archivedStore.delete(id);
+            existingArchIds.delete(id);
+          }
           activePlaced++;
         }
         existingMap.set(id, prepared);
@@ -1696,17 +1789,40 @@
   async function clearWorks(scope) {
     const db = await openDb();
     const mode = scope || 'all';
-    const stores =
+    const clearReCache =
+      mode !== 'active' &&
+      mode !== 'archived' &&
+      db.objectStoreNames &&
+      db.objectStoreNames.contains(STORE_RE_CACHE);
+    const clearCatalog =
+      mode !== 'active' &&
+      mode !== 'archived' &&
+      db.objectStoreNames &&
+      db.objectStoreNames.contains(STORE_CATALOG_CACHE);
+    const dataStores =
       mode === 'active'
         ? [STORE_ACTIVE]
         : mode === 'archived'
         ? [STORE_ARCHIVED]
-        : db.objectStoreNames && db.objectStoreNames.contains(STORE_RE_CACHE)
-        ? [STORE_ACTIVE, STORE_ARCHIVED, STORE_RE_CACHE]
-        : [STORE_ACTIVE, STORE_ARCHIVED];
-    const tx = db.transaction(stores, 'readwrite');
-    stores.forEach((s) => tx.objectStore(s).clear());
-    await txDone(tx);
+        : [
+            STORE_ACTIVE,
+            STORE_ARCHIVED,
+            ...(clearReCache ? [STORE_RE_CACHE] : []),
+            ...(clearCatalog ? [STORE_CATALOG_CACHE] : []),
+          ];
+    const hasSettings =
+      (clearReCache || clearCatalog) &&
+      db.objectStoreNames &&
+      db.objectStoreNames.contains(STORE_SETTINGS);
+    const txStores = hasSettings ? [...dataStores, STORE_SETTINGS] : dataStores;
+    const tx = db.transaction(txStores, 'readwrite');
+    const done = txDone(tx);
+    dataStores.forEach((s) => tx.objectStore(s).clear());
+    if (hasSettings) {
+      if (clearReCache) tx.objectStore(STORE_SETTINGS).delete(RE_LRU_META_KEY);
+      if (clearCatalog) tx.objectStore(STORE_SETTINGS).delete(CATALOG_LRU_META_KEY);
+    }
+    await done;
   }
 
   function serializeReHelperBundle(bundle) {
@@ -1782,48 +1898,150 @@
     return out;
   }
 
+  async function readOrSeedReHelperLruMeta(reStore, settingsStore) {
+    const rec = await reqToPromise(settingsStore.get(RE_LRU_META_KEY));
+    if (rec && rec.value && typeof rec.value === 'object' && !Array.isArray(rec.value)) {
+      const clean = {};
+      const keys = Object.keys(rec.value);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!isSafeKey(k)) continue;
+        const ts = Number(rec.value[k]);
+        if (Number.isFinite(ts)) clean[k] = ts;
+      }
+      return clean;
+    }
+    const meta = {};
+    if (typeof reStore.openCursor === 'function') {
+      await new Promise((resolve, reject) => {
+        const req = reStore.openCursor();
+        req.onsuccess = (ev) => {
+          const cursor = (ev && ev.target && ev.target.result) || req.result;
+          if (!cursor) {
+            resolve();
+            return;
+          }
+          const v = cursor.value;
+          if (v && v.reEstId) {
+            const pid = String(v.reEstId).trim();
+            if (pid && isSafeKey(pid)) {
+              const ts = Number(v.lastAccessedAt) || Number(v.fetchedAt) || 0;
+              if (!Object.prototype.hasOwnProperty.call(meta, pid) || ts > meta[pid]) {
+                meta[pid] = ts;
+              }
+            }
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error('RE cache cursor seed failed'));
+      });
+    } else if (typeof reStore.index === 'function') {
+      const idx = reStore.index('reEstId');
+      if (typeof idx.openKeyCursor === 'function') {
+        let seq = 1;
+        await new Promise((resolve, reject) => {
+          const req = idx.openKeyCursor();
+          req.onsuccess = (ev) => {
+            const cursor = (ev && ev.target && ev.target.result) || req.result;
+            if (!cursor) {
+              resolve();
+              return;
+            }
+            const pid = cursor.key != null ? String(cursor.key).trim() : '';
+            if (pid && isSafeKey(pid) && !Object.prototype.hasOwnProperty.call(meta, pid)) {
+              meta[pid] = seq++;
+            }
+            cursor.continue();
+          };
+          req.onerror = () => reject(req.error || new Error('RE cache key cursor seed failed'));
+        });
+      }
+    }
+    return meta;
+  }
+
+  function nextLruTimestamp(meta) {
+    let maxTs = 0;
+    const vals = Object.values(meta || {});
+    for (let i = 0; i < vals.length; i++) {
+      const t = Number(vals[i]) || 0;
+      if (t > maxTs) maxTs = t;
+    }
+    return Math.max(Date.now(), maxTs + 1);
+  }
+
+  async function getReCacheKeysByProjectId(reStore, reEstId) {
+    const idx = reStore.index('reEstId');
+    if (typeof idx.getAllKeys === 'function') {
+      return (await reqToPromise(idx.getAllKeys(reEstId))) || [];
+    }
+    if (typeof idx.openKeyCursor === 'function') {
+      const keys = [];
+      await new Promise((resolve, reject) => {
+        const req = idx.openKeyCursor(reEstId);
+        req.onsuccess = (ev) => {
+          const cursor = (ev && ev.target && ev.target.result) || req.result;
+          if (!cursor) {
+            resolve();
+            return;
+          }
+          keys.push(cursor.primaryKey);
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error('RE key cursor failed'));
+      });
+      return keys;
+    }
+    const recs = (await reqToPromise(idx.getAll(reEstId))) || [];
+    return recs.map((r) => r && r.cacheKey).filter(Boolean);
+  }
+
   async function putReHelperBundle(bundleOrRecord, maxProjects) {
     const serialized = serializeReHelperBundle(bundleOrRecord);
-    if (!serialized || !serialized.cacheKey || !serialized.reEstId) {
+    if (!serialized || !serialized.cacheKey || !serialized.reEstId || !isSafeKey(serialized.reEstId)) {
       return { ok: false, error: 'Missing cacheKey or reEstId' };
     }
     const cap =
       Number.isFinite(Number(maxProjects)) && Number(maxProjects) > 0
         ? Math.floor(Number(maxProjects))
         : MAX_RE_CACHE_PROJECTS;
-    serialized.lastAccessedAt = Date.now();
 
     const db = await openDb();
-    const tx = db.transaction(STORE_RE_CACHE, 'readwrite');
+    const tx = db.transaction([STORE_RE_CACHE, STORE_SETTINGS], 'readwrite');
     const done = txDone(tx);
     const store = tx.objectStore(STORE_RE_CACHE);
+    const settingsStore = tx.objectStore(STORE_SETTINGS);
+
+    const meta = await readOrSeedReHelperLruMeta(store, settingsStore);
+    const now = nextLruTimestamp(meta);
+    serialized.lastAccessedAt = now;
     store.put(serialized);
+    meta[serialized.reEstId] = now;
 
-    const allRecords = (await reqToPromise(store.getAll())) || [];
-    const latestByProject = new Map();
-    for (let i = 0; i < allRecords.length; i++) {
-      const rec = allRecords[i];
-      if (!rec || !rec.reEstId) continue;
-      const pid = String(rec.reEstId);
-      const ts = Number(rec.lastAccessedAt) || Number(rec.fetchedAt) || 0;
-      const prev = latestByProject.get(pid);
-      if (prev === undefined || ts > prev) {
-        latestByProject.set(pid, ts);
-      }
-    }
-
+    const entries = Object.entries(meta);
     const evictedProjects = [];
-    if (latestByProject.size > cap) {
-      const sortedProjects = Array.from(latestByProject.entries()).sort((a, b) => b[1] - a[1]);
-      const evictSet = new Set(sortedProjects.slice(cap).map((entry) => entry[0]));
-      for (let i = 0; i < allRecords.length; i++) {
-        const rec = allRecords[i];
-        if (rec && rec.reEstId && evictSet.has(String(rec.reEstId)) && rec.cacheKey) {
-          store.delete(rec.cacheKey);
+    if (entries.length > cap) {
+      entries.sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0));
+      const toEvict = entries.slice(cap).map((entry) => entry[0]);
+      const keysPerProject = await Promise.all(
+        toEvict.map((pid) => getReCacheKeysByProjectId(store, pid))
+      );
+      for (let i = 0; i < toEvict.length; i++) {
+        const pid = toEvict[i];
+        delete meta[pid];
+        evictedProjects.push(pid);
+        const pks = keysPerProject[i] || [];
+        for (let j = 0; j < pks.length; j++) {
+          if (pks[j]) store.delete(pks[j]);
         }
       }
-      evictSet.forEach((pid) => evictedProjects.push(pid));
     }
+
+    settingsStore.put({
+      key: RE_LRU_META_KEY,
+      value: meta,
+      updatedAt: new Date().toISOString(),
+    });
 
     await done;
     return {
@@ -1836,20 +2054,24 @@
 
   async function getReHelperBundles(reEstId) {
     const id = String(reEstId || '').trim();
-    if (!id) return [];
+    if (!id || !isSafeKey(id)) return [];
     const db = await openDb();
-    const tx = db.transaction(STORE_RE_CACHE, 'readwrite');
+    const tx = db.transaction([STORE_RE_CACHE, STORE_SETTINGS], 'readwrite');
     const done = txDone(tx);
     const store = tx.objectStore(STORE_RE_CACHE);
+    const settingsStore = tx.objectStore(STORE_SETTINGS);
     const records = (await reqToPromise(store.index('reEstId').getAll(id))) || [];
     if (records.length > 0) {
-      const now = Date.now();
+      const meta = await readOrSeedReHelperLruMeta(store, settingsStore);
+      const now = nextLruTimestamp(meta);
+      meta[id] = now;
+      settingsStore.put({
+        key: RE_LRU_META_KEY,
+        value: meta,
+        updatedAt: new Date().toISOString(),
+      });
       for (let i = 0; i < records.length; i++) {
-        const rec = records[i];
-        if (rec && rec.cacheKey) {
-          rec.lastAccessedAt = now;
-          store.put(rec);
-        }
+        if (records[i]) records[i].lastAccessedAt = now;
       }
     }
     await done;
@@ -1866,18 +2088,237 @@
   async function clearReHelperCache(reEstId) {
     const db = await openDb();
     const id = reEstId === undefined || reEstId === null ? '' : String(reEstId).trim();
-    const tx = db.transaction(STORE_RE_CACHE, 'readwrite');
+    const tx = db.transaction([STORE_RE_CACHE, STORE_SETTINGS], 'readwrite');
     const done = txDone(tx);
     const store = tx.objectStore(STORE_RE_CACHE);
+    const settingsStore = tx.objectStore(STORE_SETTINGS);
     if (!id) {
       store.clear();
+      settingsStore.delete(RE_LRU_META_KEY);
+    } else if (isSafeKey(id)) {
+      const [keys, metaRec] = await Promise.all([
+        getReCacheKeysByProjectId(store, id),
+        reqToPromise(settingsStore.get(RE_LRU_META_KEY)),
+      ]);
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i]) store.delete(keys[i]);
+      }
+      if (
+        metaRec &&
+        metaRec.value &&
+        typeof metaRec.value === 'object' &&
+        !Array.isArray(metaRec.value) &&
+        Object.prototype.hasOwnProperty.call(metaRec.value, id)
+      ) {
+        const nextMeta = { ...metaRec.value };
+        delete nextMeta[id];
+        settingsStore.put({
+          key: RE_LRU_META_KEY,
+          value: nextMeta,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+    await done;
+    return { ok: true };
+  }
+
+  function serializeCatalogCacheEntry(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    const cacheKey = String(entry.cacheKey || '').trim();
+    if (!cacheKey || !isSafeKey(cacheKey)) return null;
+    const rawItems = Array.isArray(entry.items) ? entry.items : [];
+    const items = [];
+    for (let i = 0; i < rawItems.length; i++) {
+      const it = rawItems[i];
+      if (!it || typeof it !== 'object') continue;
+      const clean = {
+        desc: String(it.desc || ''),
+        unit: String(it.unit || ''),
+        rateText: String(it.rateText || ''),
+        rate: typeof it.rate === 'number' && Number.isFinite(it.rate) ? it.rate : null,
+      };
+      if (it.specid !== undefined) clean.specid = String(it.specid || '');
+      if (it.specCode !== undefined) clean.specCode = String(it.specCode || '');
+      if (it.code !== undefined) clean.code = String(it.code || '');
+      if (it.ver !== undefined) clean.ver = String(it.ver || '');
+      items.push(clean);
+    }
+    const now = Date.now();
+    const fetchedAt = Number(entry.fetchedAt) || now;
+    const updatedAt = Number(entry.updatedAt) || fetchedAt || now;
+    return {
+      cacheKey,
+      kind: String(entry.kind || 'dsr'),
+      bookcode: String(entry.bookcode || ''),
+      chaptercode: String(entry.chaptercode || ''),
+      hiddenFields: copySafeKeys(entry.hiddenFields) || {},
+      saveMeta: copySafeKeys(entry.saveMeta) || {},
+      items,
+      fetchedAt,
+      updatedAt,
+    };
+  }
+
+  async function readOrSeedCatalogLruMeta(catStore, settingsStore) {
+    const rec = await reqToPromise(settingsStore.get(CATALOG_LRU_META_KEY));
+    const meta = {};
+    if (rec && rec.value && typeof rec.value === 'object' && !Array.isArray(rec.value)) {
+      const keys = Object.keys(rec.value);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!isSafeKey(k)) continue;
+        const ts = Number(rec.value[k]);
+        if (Number.isFinite(ts) && ts > 0) meta[k] = ts;
+      }
+      return meta;
+    }
+    const idx = catStore.index('updatedAt');
+    if (typeof idx.openKeyCursor === 'function') {
+      await new Promise((resolve, reject) => {
+        const req = idx.openKeyCursor();
+        req.onsuccess = (ev) => {
+          const cursor = (ev && ev.target && ev.target.result) || req.result;
+          if (!cursor) {
+            resolve();
+            return;
+          }
+          const pk = String(cursor.primaryKey || '').trim();
+          const ts = Number(cursor.key) || Date.now();
+          if (pk && isSafeKey(pk) && (!meta[pk] || ts > meta[pk])) {
+            meta[pk] = ts;
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error('Catalog cache cursor seed failed'));
+      });
+    }
+    return meta;
+  }
+
+  async function getCatalogCache(cacheKey) {
+    const key = String(cacheKey || '').trim();
+    if (!key || !isSafeKey(key)) return null;
+    const db = await openDb();
+    if (!db.objectStoreNames || !db.objectStoreNames.contains(STORE_CATALOG_CACHE)) {
+      return null;
+    }
+    const tx = db.transaction(STORE_CATALOG_CACHE, 'readonly');
+    const rec = await reqToPromise(tx.objectStore(STORE_CATALOG_CACHE).get(key));
+    return rec || null;
+  }
+
+  async function putCatalogCache(entry, maxEntries) {
+    const serialized = serializeCatalogCacheEntry(entry);
+    if (!serialized) {
+      return { ok: false, error: 'Missing or invalid catalog cacheKey' };
+    }
+    const cap =
+      Number.isFinite(Number(maxEntries)) && Number(maxEntries) > 0
+        ? Math.floor(Number(maxEntries))
+        : MAX_CATALOG_CACHE_ENTRIES;
+
+    const db = await openDb();
+    const tx = db.transaction([STORE_CATALOG_CACHE, STORE_SETTINGS], 'readwrite');
+    const done = txDone(tx);
+    const store = tx.objectStore(STORE_CATALOG_CACHE);
+    const settingsStore = tx.objectStore(STORE_SETTINGS);
+
+    const meta = await readOrSeedCatalogLruMeta(store, settingsStore);
+    const now = nextLruTimestamp(meta);
+    serialized.updatedAt = now;
+    store.put(serialized);
+    meta[serialized.cacheKey] = now;
+
+    const entries = Object.entries(meta);
+    const evictedKeys = [];
+    if (entries.length > cap) {
+      entries.sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0));
+      const toEvict = entries.slice(cap).map((e) => e[0]);
+      for (let i = 0; i < toEvict.length; i++) {
+        const k = toEvict[i];
+        delete meta[k];
+        evictedKeys.push(k);
+        store.delete(k);
+      }
+    }
+
+    settingsStore.put({
+      key: CATALOG_LRU_META_KEY,
+      value: meta,
+      updatedAt: new Date().toISOString(),
+    });
+
+    await done;
+    return {
+      ok: true,
+      cacheKey: serialized.cacheKey,
+      evictedKeys,
+    };
+  }
+
+  async function deleteCatalogCache(cacheKey) {
+    const key = String(cacheKey || '').trim();
+    if (!key || !isSafeKey(key)) return { ok: false };
+    const db = await openDb();
+    if (!db.objectStoreNames || !db.objectStoreNames.contains(STORE_CATALOG_CACHE)) {
+      return { ok: true };
+    }
+    const tx = db.transaction([STORE_CATALOG_CACHE, STORE_SETTINGS], 'readwrite');
+    const done = txDone(tx);
+    const store = tx.objectStore(STORE_CATALOG_CACHE);
+    const settingsStore = tx.objectStore(STORE_SETTINGS);
+    store.delete(key);
+    const metaRec = await reqToPromise(settingsStore.get(CATALOG_LRU_META_KEY));
+    if (
+      metaRec &&
+      metaRec.value &&
+      typeof metaRec.value === 'object' &&
+      !Array.isArray(metaRec.value) &&
+      Object.prototype.hasOwnProperty.call(metaRec.value, key)
+    ) {
+      const nextMeta = { ...metaRec.value };
+      delete nextMeta[key];
+      settingsStore.put({
+        key: CATALOG_LRU_META_KEY,
+        value: nextMeta,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    await done;
+    return { ok: true };
+  }
+
+  async function clearCatalogCache(prefix) {
+    const pfx = prefix === undefined || prefix === null ? '' : String(prefix).trim();
+    const db = await openDb();
+    if (!db.objectStoreNames || !db.objectStoreNames.contains(STORE_CATALOG_CACHE)) {
+      return { ok: true };
+    }
+    const tx = db.transaction([STORE_CATALOG_CACHE, STORE_SETTINGS], 'readwrite');
+    const done = txDone(tx);
+    const store = tx.objectStore(STORE_CATALOG_CACHE);
+    const settingsStore = tx.objectStore(STORE_SETTINGS);
+    if (!pfx) {
+      store.clear();
+      settingsStore.delete(CATALOG_LRU_META_KEY);
     } else {
-      const records = (await reqToPromise(store.index('reEstId').getAll(id))) || [];
-      for (let i = 0; i < records.length; i++) {
-        if (records[i] && records[i].cacheKey) {
-          store.delete(records[i].cacheKey);
+      const meta = await readOrSeedCatalogLruMeta(store, settingsStore);
+      const nextMeta = {};
+      const keys = Object.keys(meta);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k.startsWith(pfx)) {
+          store.delete(k);
+        } else {
+          nextMeta[k] = meta[k];
         }
       }
+      settingsStore.put({
+        key: CATALOG_LRU_META_KEY,
+        value: nextMeta,
+        updatedAt: new Date().toISOString(),
+      });
     }
     await done;
     return { ok: true };
@@ -2098,6 +2539,15 @@
         getAllReHelperBundles: () => callBgDb('getAllReHelperBundles', []),
         clearReHelperCache: (reEstId) =>
           callBgDb('clearReHelperCache', reEstId === undefined ? [] : [reEstId]),
+        getCatalogCache: (cacheKey) => callBgDb('getCatalogCache', [cacheKey]),
+        putCatalogCache: (entry, maxEntries) =>
+          callBgDb(
+            'putCatalogCache',
+            maxEntries === undefined ? [entry] : [entry, maxEntries]
+          ),
+        deleteCatalogCache: (cacheKey) => callBgDb('deleteCatalogCache', [cacheKey]),
+        clearCatalogCache: (prefix) =>
+          callBgDb('clearCatalogCache', prefix === undefined ? [] : [prefix]),
         exportDatabasePayload: (scope) => callBgDb('exportDatabasePayload', [scope]),
         importDatabasePayload: (parsed) => callBgDb('importDatabasePayload', [parsed]),
       }
@@ -2123,6 +2573,10 @@
         getReHelperBundles,
         getAllReHelperBundles,
         clearReHelperCache,
+        getCatalogCache,
+        putCatalogCache,
+        deleteCatalogCache,
+        clearCatalogCache,
         exportDatabasePayload,
         importDatabasePayload,
       };
@@ -2137,7 +2591,9 @@
     STORE_ARCHIVED,
     STORE_SETTINGS,
     STORE_RE_CACHE,
+    STORE_CATALOG_CACHE,
     MAX_RE_CACHE_PROJECTS,
+    MAX_CATALOG_CACHE_ENTRIES,
     serializeReHelperBundle,
     deserializeReHelperBundle,
     isSafeKey,
