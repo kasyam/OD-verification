@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { extDir, require, runExtScriptInContext } from './vm-runner.mjs';
@@ -37,6 +38,10 @@ export class MiniElement {
   }
 
   get firstElementChild() {
+    return this.children[0] || null;
+  }
+
+  get firstChild() {
     return this.children[0] || null;
   }
 
@@ -198,7 +203,9 @@ export class MiniElement {
     const out = [];
     const seen = new Set();
     const walk = (node) => {
-      for (const ch of node.children) {
+      const kids = node && node.children ? node.children : [];
+      for (let i = 0; i < kids.length; i++) {
+        const ch = kids[i];
         if (selectors.some((sel) => matchesCompoundSelector(ch, sel))) {
           if (!seen.has(ch)) {
             seen.add(ch);
@@ -264,21 +271,29 @@ export function matchesSimpleSelector(el, sel) {
   }
 
   for (const am of attrMatches) {
-    const starEq = am.match(/^([a-zA-Z0-9_-]+)\*=["']?([^"']+)["']?$/);
+    const starEq = am.match(/^([a-zA-Z0-9_-]+)\*=["']?([^"']+)["']?(?:\s+([iI]))?$/);
     if (starEq) {
       const v = el.getAttribute(starEq[1]) || '';
-      if (!v.includes(starEq[2])) return false;
+      const hit = starEq[3]
+        ? v.toLowerCase().includes(starEq[2].toLowerCase())
+        : v.includes(starEq[2]);
+      if (!hit) return false;
       continue;
     }
-    const caretEq = am.match(/^([a-zA-Z0-9_-]+)\^=["']?([^"']+)["']?$/);
+    const caretEq = am.match(/^([a-zA-Z0-9_-]+)\^=["']?([^"']+)["']?(?:\s+([iI]))?$/);
     if (caretEq) {
       const v = el.getAttribute(caretEq[1]) || '';
-      if (!v.startsWith(caretEq[2])) return false;
+      const hit = caretEq[3]
+        ? v.toLowerCase().startsWith(caretEq[2].toLowerCase())
+        : v.startsWith(caretEq[2]);
+      if (!hit) return false;
       continue;
     }
-    const eq = am.match(/^([a-zA-Z0-9_-]+)=["']?([^"']+)["']?$/);
+    const eq = am.match(/^([a-zA-Z0-9_-]+)=["']?([^"']+)["']?(?:\s+([iI]))?$/);
     if (eq) {
-      if ((el.getAttribute(eq[1]) || '') !== eq[2]) return false;
+      const v = el.getAttribute(eq[1]) || '';
+      const hit = eq[3] ? v.toLowerCase() === eq[2].toLowerCase() : v === eq[2];
+      if (!hit) return false;
       continue;
     }
     if (!el.hasAttribute(am)) return false;
@@ -287,11 +302,19 @@ export function matchesSimpleSelector(el, sel) {
 }
 
 export function matchesCompoundSelector(el, sel) {
-  const tokens = sel
+  const brackets = [];
+  const masked = sel
     .trim()
+    .replace(/\[(?:[^\]"']|"[^"]*"|'[^']*')+\]/g, (m) => {
+      const idx = brackets.length;
+      brackets.push(m);
+      return `__P3H_BRACKET_${idx}__`;
+    });
+  const tokens = masked
     .replace(/\s*>\s*/g, ' > ')
     .split(/\s+/)
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((t) => t.replace(/__P3H_BRACKET_(\d+)__/g, (_, i) => brackets[Number(i)]));
   if (tokens.length === 0) return false;
   if (!matchesSimpleSelector(el, tokens[tokens.length - 1])) return false;
   let cur = el.parentElement;
@@ -373,6 +396,7 @@ export function loadExtensionModules() {
       return parseMiniHtml(html);
     }
   };
+  const embookPrevPath = path.join(extDir, 'embook-prev-measurements.js');
   _loadedModules = {
     shared: require(path.join(extDir, 'shared.js')),
     db: require(path.join(extDir, 'db.js')),
@@ -380,7 +404,9 @@ export function loadExtensionModules() {
     extractor: require(path.join(extDir, 'extractor.js')),
     register: require(path.join(extDir, 'register.js')),
     reBatch: require(path.join(extDir, 're-batch.js')),
+    reRemarks: require(path.join(extDir, 're-remarks.js')),
     embookReTbe: require(path.join(extDir, 'embook-re-tbe.js')),
+    embookPrevMeasurements: fs.existsSync(embookPrevPath) ? require(embookPrevPath) : null,
     overlay: require(path.join(extDir, 'overlay.js')),
   };
   return _loadedModules;
@@ -552,12 +578,12 @@ export function buildRePageHtml({ reEstId, headings, activeHeadId, items, pageTo
 
 export function parseRichHtml(html) {
   const root = parseMiniHtml(html);
-  const docListeners = new Map();
 
   const enhance = (node) => {
     if (!node || typeof node !== 'object' || node._richEnhanced) return node;
     node._richEnhanced = true;
     node._listeners = new Map();
+    node._captureListeners = new Map();
     node.style = node.style || {};
     node.scrollTop = 0;
 
@@ -728,37 +754,96 @@ export function parseRichHtml(html) {
     node.blur = () => {
       if (root.activeElement === node) root.activeElement = root.body;
     };
-    node.addEventListener = (type, fn) => {
-      if (!node._listeners.has(type)) node._listeners.set(type, new Set());
-      node._listeners.get(type).add(fn);
+    node.addEventListener = (type, fn, opts) => {
+      const isCap = Boolean(typeof opts === 'boolean' ? opts : opts && opts.capture);
+      const map = isCap
+        ? node._captureListeners || (node._captureListeners = new Map())
+        : node._listeners || (node._listeners = new Map());
+      if (!map.has(type)) map.set(type, new Set());
+      map.get(type).add(fn);
     };
-    node.removeEventListener = (type, fn) => {
-      const set = node._listeners.get(type);
+    node.removeEventListener = (type, fn, opts) => {
+      const isCap = Boolean(typeof opts === 'boolean' ? opts : opts && opts.capture);
+      const map = isCap ? node._captureListeners : node._listeners;
+      const set = map && map.get(type);
       if (set) set.delete(fn);
     };
     node.dispatchEvent = (ev) => {
       const evt = ev && typeof ev === 'object' ? { ...ev } : { type: String(ev || '') };
       if (!evt.target) evt.target = node;
-      if (typeof evt.preventDefault !== 'function') evt.preventDefault = () => {};
-      if (typeof evt.stopPropagation !== 'function') evt.stopPropagation = () => {};
-      let cur = node;
+      evt.defaultPrevented = Boolean(evt.defaultPrevented);
+      const origPrevent =
+        typeof evt.preventDefault === 'function' ? evt.preventDefault.bind(evt) : () => {};
+      evt.preventDefault = () => {
+        evt.defaultPrevented = true;
+        if (ev && typeof ev === 'object') ev.defaultPrevented = true;
+        origPrevent();
+      };
       let stopped = false;
-      const origStop = evt.stopPropagation;
+      let stoppedImmediate = false;
+      const origStop =
+        typeof evt.stopPropagation === 'function' ? evt.stopPropagation.bind(evt) : () => {};
       evt.stopPropagation = () => {
         stopped = true;
         origStop();
       };
-      while (cur) {
-        const ls = cur._listeners && cur._listeners.get(evt.type);
-        if (ls) {
-          for (const fn of Array.from(ls)) fn(evt);
-        }
-        if (stopped) break;
-        cur = cur.parentElement;
+      const origStopImmediate =
+        typeof evt.stopImmediatePropagation === 'function'
+          ? evt.stopImmediatePropagation.bind(evt)
+          : () => {};
+      evt.stopImmediatePropagation = () => {
+        stoppedImmediate = true;
+        stopped = true;
+        origStopImmediate();
+      };
+      const ancestors = [];
+      let p = node.parentElement;
+      while (p) {
+        ancestors.unshift(p);
+        p = p.parentElement;
       }
-      return true;
+      for (let i = 0; i < ancestors.length; i++) {
+        const anc = ancestors[i];
+        const capLs = anc._captureListeners && anc._captureListeners.get(evt.type);
+        if (capLs) {
+          evt.currentTarget = anc;
+          for (const fn of Array.from(capLs)) {
+            fn(evt);
+            if (stoppedImmediate) break;
+          }
+        }
+        if (stopped || stoppedImmediate) break;
+      }
+      if (!stopped && !stoppedImmediate) {
+        const selfCap = node._captureListeners && node._captureListeners.get(evt.type);
+        if (selfCap) {
+          evt.currentTarget = node;
+          for (const fn of Array.from(selfCap)) {
+            fn(evt);
+            if (stoppedImmediate) break;
+          }
+        }
+      }
+      if (!stopped && !stoppedImmediate) {
+        let cur = node;
+        while (cur) {
+          const ls = cur._listeners && cur._listeners.get(evt.type);
+          if (ls) {
+            evt.currentTarget = cur;
+            for (const fn of Array.from(ls)) {
+              fn(evt);
+              if (stoppedImmediate) break;
+            }
+          }
+          if (stopped || stoppedImmediate) break;
+          cur = cur.parentElement;
+        }
+      }
+      evt.currentTarget = null;
+      return !evt.defaultPrevented;
     };
-    node.click = () => node.dispatchEvent({ type: 'click', target: node });
+    node.click = () =>
+      node.dispatchEvent({ type: 'click', target: node, bubbles: true, cancelable: true });
     return node;
   };
 
@@ -778,21 +863,6 @@ export function parseRichHtml(html) {
     return enhance(el);
   };
   root.createTextNode = (txt) => ({ nodeType: 3, nodeValue: String(txt == null ? '' : txt) });
-  root.addEventListener = (type, fn) => {
-    if (!docListeners.has(type)) docListeners.set(type, new Set());
-    docListeners.get(type).add(fn);
-  };
-  root.removeEventListener = (type, fn) => {
-    const set = docListeners.get(type);
-    if (set) set.delete(fn);
-  };
-  root.dispatchEvent = (ev) => {
-    const set = docListeners.get(ev && ev.type);
-    if (set) {
-      for (const fn of Array.from(set)) fn(ev);
-    }
-    return true;
-  };
   return root;
 }
 
@@ -850,7 +920,10 @@ export function createContentScriptVm(options = {}) {
     DOMParser: DOMParserImpl,
     document: opts.document !== undefined ? opts.document : opts.doc !== undefined ? opts.doc : null,
     chrome: opts.chrome || { runtime: { sendMessage: () => {} } },
-    __P3H__: opts.p3h || opts.__P3H__ || {},
+    __P3H__: {
+      shared: loadExtensionModules().shared,
+      ...(opts.p3h || opts.__P3H__ || {}),
+    },
     ...(opts.globals || {}),
   };
   sandbox.window = sandbox;

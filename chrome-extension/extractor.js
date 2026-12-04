@@ -3211,6 +3211,7 @@
     postBatchWave,
     buildDirectEagreementParams,
     isPortalErrorHtml,
+    extractArgsFromOnclick,
     extractActivityName,
     extractEstimateCode,
     isHelperActivity,

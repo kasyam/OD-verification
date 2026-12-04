@@ -137,3 +137,17 @@ ALL_P3H_V2_UNIT_TESTS_PASSED
 - **MutationObserver Scope**: Keep `#pt-file_table_list`, `.dataTables_wrapper`, and `.p3h-*` containers excluded in [`overlay.js`](chrome-extension/overlay.js); handle table redraws via `p3h:dt:draw`.
 - **Pagination Focus & Scroll**: Blur focused elements inside `.dataTables_paginate` on `page.dt`/`draw.dt` (sync + `setTimeout(0)`), suppress `.dataTables_paginate` `:focus` outline/`box-shadow` in [`overlay.css`](chrome-extension/overlay.css), and scroll via `anchorEl.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'auto' })` with ancestor/window fallbacks.
 - **Verify After Edits**: Run `node chrome-extension/tests/verify_v2.mjs` after any JavaScript change and add regression coverage for bug fixes.
+
+### Pre-Commit Hook
+A zero-dependency Git `pre-commit` hook is version-controlled in [`.githooks/pre-commit`](.githooks/pre-commit) and backed by [`scripts/pre-commit.mjs`](scripts/pre-commit.mjs). It validates staged index content across hygiene/conflict/secret checks, JSON & MV3 manifest asset integrity, `node --check` JS/MJS syntax, CSS balance/performance rules, extension invariants, and [`verify_v2.mjs`](chrome-extension/tests/verify_v2.mjs) (whenever `chrome-extension/**` is staged):
+
+```bash
+# One-time setup per clone (sets git config --local core.hooksPath .githooks)
+node scripts/pre-commit.mjs --install
+
+# Manual audit of all tracked files
+node scripts/pre-commit.mjs --all
+
+# Skip Stage 6 unit tests on a WIP commit (still runs static checks)
+P3H_SKIP_TESTS=1 git commit -m "wip"
+```

@@ -37,9 +37,8 @@
   const RE_WORKSPACE_SELECTOR = '.pt-left-est, #pt-specifications, #pt-specifications2';
   const EMBOOK_ENTRY_WORKSPACE_SELECTOR =
     '#pt-slide-left ul#tabs a.active[onclick*="callembook"], #pt-slide-left [onclick*="callembookprevioustab"], #pt-side-menu-full a.active[onclick*="callembook"]';
-  const P3H_UI_INTERNAL_SELECTOR =
-    (shared && shared.P3H_UI_INTERNAL_SELECTOR) ||
-    '#p3h-toolbar, #p3h-drawer, #p3h-drawer-backdrop, #p3h-register-modal, .p3h-cell-meta, #p3h-re-modal-overlay, #p3h-re-split-backdrop, #p3h-re-batch-btn, .p3h-re-trigger-btn, #p3h-re-helper-btn, .p3h-re-helper-btn, .p3h-re-item-helper, #p3h-emb-tbe-bar, .p3h-emb-tbe-bar, #p3h-emb-tbe-modal, .p3h-emb-item-helper, #p3h-emb-totals-bar, .p3h-emb-totals-bar, #p3h-emb-extra-modal, .p3h-emb-extra-modal';
+  // Covers P3H internal overlays/controls (incl. #p3h-re-modal-overlay, #p3h-re-batch-btn, #p3h-re-helper-btn, .p3h-re-item-helper)
+  const P3H_UI_INTERNAL_SELECTOR = shared.P3H_UI_INTERNAL_SELECTOR;
 
   const TARGET_OPTIONS = [
     { key: 'unscanned', label: 'New / Unscanned Works', defaultChecked: true },
@@ -122,8 +121,10 @@
   let pendingPaginationRaf = null;
   let registerLoadPromise = null;
   let reBatchLoadPromise = null;
+  let reRemarksLoadPromise = null;
   let embookReTbeLoadPromise = null;
   let embookExtraItemsLoadPromise = null;
+  let embookPrevMeasurementsLoadPromise = null;
 
   function invalidateRowsMetaCache() {
     state.cachedAllRowsMeta = null;
@@ -193,6 +194,15 @@
     }
   );
 
+  const ensureReRemarksLoaded = makeLazyModuleLoader(
+    'reRemarks',
+    're-remarks.js',
+    () => reRemarksLoadPromise,
+    (p) => {
+      reRemarksLoadPromise = p;
+    }
+  );
+
   const loadEmbookReTbeModule = makeLazyModuleLoader(
     'embookReTbe',
     'embook-re-tbe.js',
@@ -211,11 +221,27 @@
     }
   );
 
+  const loadEmbookPrevMeasurementsModule = makeLazyModuleLoader(
+    'embookPrevMeasurements',
+    'embook-prev-measurements.js',
+    () => embookPrevMeasurementsLoadPromise,
+    (p) => {
+      embookPrevMeasurementsLoadPromise = p;
+    }
+  );
+
   function ensureEmbookReTbeLoaded() {
-    if (P3H.embookReTbe && P3H.embookExtraItems) return Promise.resolve(P3H.embookReTbe);
+    if (P3H.embookReTbe && P3H.embookExtraItems && P3H.embookPrevMeasurements) {
+      return Promise.resolve(P3H.embookReTbe);
+    }
     return ensureReBatchLoaded()
       .then(() => loadEmbookReTbeModule())
-      .then((mod) => loadEmbookExtraItemsModule().catch(() => null).then(() => mod));
+      .then((mod) =>
+        Promise.all([
+          loadEmbookExtraItemsModule().catch(() => null),
+          loadEmbookPrevMeasurementsModule().catch(() => null),
+        ]).then(() => mod)
+      );
   }
 
   async function refreshRegisterIfOpen() {
@@ -3104,22 +3130,64 @@
     }
   }
 
+  let remarkSyncQueued = false;
+  function queueRemarkSync() {
+    if (remarkSyncQueued) return;
+    remarkSyncQueued = true;
+    Promise.resolve().then(() => {
+      remarkSyncQueued = false;
+      if (P3H.reRemarks && typeof P3H.reRemarks.syncNow === 'function') {
+        P3H.reRemarks.syncNow(document);
+      }
+    });
+  }
+
   function maybeLoadReBatchIfPresent() {
     if (!hasDocument || typeof document.querySelector !== 'function') return;
-    if (P3H.reBatch && P3H.embookReTbe) return;
-    if (!P3H.reBatch && document.querySelector(RE_WORKSPACE_SELECTOR)) {
+    const specEl = document.querySelector('#pt-specifications');
+    if (!specEl && !document.querySelector('#pt-slide-right')) return;
+    if (P3H.reBatch && P3H.embookReTbe && P3H.reRemarks) {
+      if (typeof P3H.reRemarks.syncNow === 'function') {
+        queueRemarkSync();
+      }
+      return;
+    }
+    const hasSpec = Boolean(specEl);
+    const hasReWorkspace = Boolean(document.querySelector(RE_WORKSPACE_SELECTOR));
+    const hasEmbookEntry =
+      hasSpec && Boolean(document.querySelector(EMBOOK_ENTRY_WORKSPACE_SELECTOR));
+    if (!P3H.reBatch && hasReWorkspace) {
       ensureReBatchLoaded().catch((err) => {
         console.warn('[P3H] Failed to load RE Helper module:', err);
       });
     }
-    if (
-      !P3H.embookReTbe &&
-      document.querySelector('#pt-specifications') &&
-      document.querySelector(EMBOOK_ENTRY_WORKSPACE_SELECTOR)
-    ) {
+    if (!P3H.embookReTbe && hasEmbookEntry) {
       ensureEmbookReTbeLoaded().catch((err) => {
         console.warn('[P3H] Failed to load e-MBook RE TBE module:', err);
       });
+    }
+    if (P3H.reRemarks && typeof P3H.reRemarks.syncNow === 'function') {
+      queueRemarkSync();
+    } else if (!P3H.reRemarks) {
+      let shouldLoadRemarks =
+        hasReWorkspace ||
+        hasEmbookEntry ||
+        Boolean(document.querySelector('[onclick*="addRESpecRemark"]'));
+      if (!shouldLoadRemarks) {
+        const devHost = document.querySelector('#pt-parent #pt-specifications');
+        shouldLoadRemarks = Boolean(
+          devHost && /deviation\s+statement/i.test(devHost.textContent || '')
+        );
+      }
+      if (shouldLoadRemarks) {
+        ensureReRemarksLoaded()
+          .then((mod) => {
+            if (mod && typeof mod.syncNow === 'function') queueRemarkSync();
+          })
+          .catch((err) => {
+            console.warn('[P3H] Failed to load RE Remarks module:', err);
+          });
+      }
     }
   }
 
@@ -3452,6 +3520,7 @@
     scrollWorksTableToTop,
     ensureRegisterLoaded,
     ensureReBatchLoaded,
+    ensureReRemarksLoaded,
     ensureEmbookReTbeLoaded,
   });
 

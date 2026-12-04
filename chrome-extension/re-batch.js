@@ -41,10 +41,21 @@
     return defaultMs;
   }
 
-  const RE_INTERNAL_SELECTOR =
-    shared && shared.P3H_UI_INTERNAL_SELECTOR
-      ? `${shared.P3H_UI_INTERNAL_SELECTOR}, #pt-file_table_list, .dataTables_wrapper`
-      : '#p3h-toolbar, #p3h-drawer, #p3h-drawer-backdrop, #p3h-register-modal, .p3h-cell-meta, #pt-file_table_list, .dataTables_wrapper, #p3h-re-modal-overlay, #p3h-re-split-backdrop, #p3h-re-batch-btn, .p3h-re-trigger-btn, #p3h-re-helper-btn, .p3h-re-helper-btn, .p3h-re-item-helper, #p3h-emb-tbe-bar, .p3h-emb-tbe-bar, #p3h-emb-tbe-modal';
+  let cachedDomParser = null;
+  function getDomParser() {
+    if (typeof DOMParser === 'undefined') return null;
+    if (!cachedDomParser) cachedDomParser = new DOMParser();
+    return cachedDomParser;
+  }
+
+  // Covers P3H internal overlays/controls (incl. #p3h-re-modal-overlay, #p3h-re-batch-btn, #p3h-re-helper-btn, .p3h-re-item-helper)
+  const RE_INTERNAL_SELECTOR = [
+    shared && shared.P3H_UI_INTERNAL_SELECTOR,
+    '#pt-file_table_list',
+    '.dataTables_wrapper',
+  ]
+    .filter(Boolean)
+    .join(', ');
 
   const QTY_EPS = 0.0005;
 
@@ -1091,7 +1102,8 @@
       };
     }
 
-    if (typeof DOMParser === 'undefined') {
+    const domParser = getDomParser();
+    if (!domParser) {
       return {
         kind: 'error',
         measurementIds: [],
@@ -1103,7 +1115,7 @@
       };
     }
 
-    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    const doc = domParser.parseFromString(raw, 'text/html');
     const expectedId =
       expectedHeadSpecId !== undefined && expectedHeadSpecId !== null
         ? String(expectedHeadSpecId).trim()
@@ -1568,11 +1580,12 @@
     ) {
       return { ok: false, error: 'Portal returned an error page', items: [], bySpecId: new Map(), bySlAndCode: new Map() };
     }
-    if (typeof DOMParser === 'undefined') {
+    const domParser = getDomParser();
+    if (!domParser) {
       return { ok: false, error: 'DOMParser unavailable', items: [], bySpecId: new Map(), bySlAndCode: new Map() };
     }
 
-    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    const doc = domParser.parseFromString(raw, 'text/html');
     const table = doc.querySelector('table#pt-specifications') || doc.querySelector('table');
     if (!table) {
       return { ok: false, error: 'Deviation table not found', items: [], bySpecId: new Map(), bySlAndCode: new Map() };
@@ -1629,6 +1642,19 @@
       }
 
       const headspecid = extractHeadSpecIdFromNodes([trTop, trMiddle, trBottom]);
+      let hasRemark = null;
+      if (headspecid) {
+        const remarkNodes = [trTop, trMiddle, trBottom];
+        let editEl = null;
+        for (let n = 0; n < remarkNodes.length; n++) {
+          const rn = remarkNodes[n];
+          if (!rn || typeof rn.querySelector !== 'function') continue;
+          if (!editEl) editEl = rn.querySelector(`#edit${headspecid}`);
+        }
+        if (editEl && !hasClass(editEl, 'hide')) {
+          hasRemark = true;
+        }
+      }
       const desc = trMiddle ? cleanSingleLine(trMiddle.textContent) : '';
       const isCompactBottom = bottomTds.length < 15;
 
@@ -1638,6 +1664,7 @@
         specCode,
         unit,
         desc,
+        hasRemark,
         dprQty: parseSignedNumberOrNull(bottomTds[0] ? bottomTds[0].textContent : ''),
         origRate: parseSignedNumberOrNull(bottomTds[1] ? bottomTds[1].textContent : ''),
         origAmount: parseSignedNumberOrNull(bottomTds[2] ? bottomTds[2].textContent : ''),
@@ -1696,11 +1723,12 @@
     ) {
       return { ok: false, error: 'Portal returned an error page', totalsBySpecId: new Map() };
     }
-    if (typeof DOMParser === 'undefined') {
+    const domParser = getDomParser();
+    if (!domParser) {
       return { ok: false, error: 'DOMParser unavailable', totalsBySpecId: new Map() };
     }
 
-    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    const doc = domParser.parseFromString(raw, 'text/html');
     const totalsBySpecId = new Map();
     const totalEls = Array.from(doc.querySelectorAll('[id^="spectotal"]'));
     for (let i = 0; i < totalEls.length; i++) {
@@ -1780,7 +1808,8 @@
         entriesBySpecId: new Map(),
       };
     }
-    if (typeof DOMParser === 'undefined') {
+    const domParser = getDomParser();
+    if (!domParser) {
       return {
         ok: false,
         error: 'DOMParser unavailable',
@@ -1789,7 +1818,7 @@
       };
     }
 
-    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    const doc = domParser.parseFromString(raw, 'text/html');
     const pendingBySpecId = new Map();
     const entriesBySpecId = new Map();
     const seenEntryIds = new Set();
@@ -1942,7 +1971,8 @@
         unit: '',
       };
     }
-    if (typeof DOMParser === 'undefined') {
+    const domParser = getDomParser();
+    if (!domParser) {
       return {
         ok: false,
         error: 'DOMParser unavailable',
@@ -1953,7 +1983,7 @@
       };
     }
 
-    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    const doc = domParser.parseFromString(raw, 'text/html');
     const draftContainer = doc.querySelector('#t6');
     if (!draftContainer) {
       return { ok: true, rows: [], canEdit: false, canDelete: false, unit: '' };
@@ -5915,6 +5945,7 @@
 
   const uiState = {
     lastBtnSig: '',
+    lastRemarkSyncSig: '',
     modalActive: false,
     mbookModalActive: false,
     closeMbookModalHook: null,
@@ -6349,14 +6380,19 @@
     return renderSingleInlineHelperNode(doc, table, item, model);
   }
 
-  function renderInlineReHelpers(rootDoc, bundle) {
+  function renderInlineReHelpers(rootDoc, bundle, workCtx, opts) {
     if (!rootDoc || typeof rootDoc.querySelector !== 'function') return 0;
     const table = rootDoc.querySelector('#pt-specifications');
     if (!table) return 0;
 
     const extracted = extractReSpecItems(rootDoc);
+    const resolvedCtx = workCtx || resolveReWorkContext(rootDoc, null, extracted);
+    const skipRemarkSync = Boolean(opts && opts.skipRemarkSync);
     if (!bundle) {
       table.querySelectorAll('.p3h-re-item-helper').forEach((n) => n.remove());
+      if (!skipRemarkSync) {
+        P3H.reRemarks?.syncRePage?.(rootDoc, null, resolvedCtx);
+      }
       return 0;
     }
 
@@ -6369,6 +6405,10 @@
         rendered++;
       }
     });
+
+    if (!skipRemarkSync) {
+      P3H.reRemarks?.syncRePage?.(rootDoc, bundle, resolvedCtx);
+    }
 
     return rendered;
   }
@@ -7713,15 +7753,34 @@
       }
     });
 
+    function formatModalRemarkCellHtml(sid, estIdOverride) {
+      const workCtx = !estIdOverride ? resolveReWorkContext(document, ctx, extracted) : null;
+      const estId = String(estIdOverride || (workCtx && workCtx.reEstId) || '').trim();
+      const devInfo =
+        currentBundle && currentBundle.devBySpecId instanceof Map
+          ? currentBundle.devBySpecId.get(sid) || null
+          : null;
+      const hasRemarkHint =
+        devInfo && devInfo.hasRemark !== undefined ? devInfo.hasRemark : undefined;
+      if (P3H.reRemarks && typeof P3H.reRemarks.remarkCellHtml === 'function') {
+        return P3H.reRemarks.remarkCellHtml(estId, sid, { hasRemark: hasRemarkHint });
+      }
+      return `<div class="p3h-re-remark-cell" data-p3h-remark-est="${escapeHtml(estId)}" data-p3h-remark-sid="${escapeHtml(
+        sid
+      )}"><span class="p3h-re-remark-empty">—</span></div>`;
+    }
+
     function buildModalTbodyRowsHtml(list) {
       if (!list || list.length === 0) {
-        return `<tr><td colspan="10" style="text-align:center;padding:28px;color:#64748b;">No items found in the active heading.</td></tr>`;
+        return `<tr><td colspan="11" style="text-align:center;padding:28px;color:#64748b;">No items found in the active heading.</td></tr>`;
       }
+      const workCtx = resolveReWorkContext(document, ctx, extracted);
       return list
         .map((it) => {
           const m = helperModelBySpecId.get(it.headspecid) || null;
           const compactSpec = formatCompactSpecCode(it.specCode);
           const sidEsc = escapeHtml(it.headspecid);
+          const remarkCellHtml = formatModalRemarkCellHtml(it.headspecid, workCtx.reEstId);
           return `
                   <tr class="p3h-re-row" data-specid="${sidEsc}" data-idx="${it.index}">
                     <td style="text-align:center;"><input type="checkbox" class="p3h-re-cb" data-specid="${sidEsc}" ${
@@ -7744,6 +7803,7 @@
             m,
             it
           )}</td>
+                    <td class="p3h-re-col-remark" data-remark-cell="${sidEsc}">${remarkCellHtml}</td>
                   </tr>`;
         })
         .join('');
@@ -7860,6 +7920,7 @@
                   <th width="186" style="text-align:right;">TBE Qty</th>
                   <th width="114" style="text-align:right;">RE Total / Amt</th>
                   <th width="86" style="text-align:center;">Dev %</th>
+                  <th width="160">Remark</th>
                 </tr>
               </thead>
               <tbody id="p3h-re-tbody">
@@ -8110,6 +8171,7 @@
         const tbeTd = cells[7] || null;
         const amtCell = cells[8] || null;
         const devTd = cells[9] || null;
+        const remarkTd = cells[10] || null;
         const wrap = tbeTd && tbeTd.children ? tbeTd.children[0] : null;
         const wrapKids = wrap && wrap.children ? wrap.children : [];
         const item = itemBySpecId.get(sid);
@@ -8127,6 +8189,7 @@
           delBtn: wrapKids[3] || null,
           amtCell,
           devTd,
+          remarkTd,
           searchText: buildItemSearchText(item),
         });
       }
@@ -8134,6 +8197,52 @@
     }
 
     indexModalRows();
+
+    function prefetchModalRemarks(targetEstId, targetList) {
+      const estId = String(targetEstId || '').trim();
+      if (!estId || !Array.isArray(targetList) || targetList.length === 0) return;
+      const reRemarks = P3H.reRemarks;
+      if (!reRemarks || typeof reRemarks.fetchHeadingRemarksBatch !== 'function') return;
+      const hasTransport = Boolean(
+        extractor &&
+          (typeof extractor.postBatchWave === 'function' ||
+            typeof extractor.postForm === 'function')
+      );
+      if (!hasTransport) return;
+      const uncachedList = targetList.filter((it) => {
+        const sid = String((it && it.headspecid) || '').trim();
+        if (!sid) return false;
+        const cachedEntry =
+          typeof reRemarks.getCachedRemark === 'function'
+            ? reRemarks.getCachedRemark(estId, sid)
+            : null;
+        return !(cachedEntry && cachedEntry.known);
+      });
+      if (uncachedList.length === 0) return;
+      reRemarks.fetchHeadingRemarksBatch(estId, uncachedList, {
+        editable: true,
+        onBatch: (updatedSids) => {
+          if (!uiState.modalActive || !tbody) return;
+          const liveEstId = String(
+            resolveReWorkContext(document, ctx, extracted).reEstId || ''
+          ).trim();
+          if (liveEstId && liveEstId !== estId) return;
+          const sids = Array.isArray(updatedSids) ? updatedSids : [];
+          for (let i = 0; i < sids.length; i++) {
+            const sid = String(sids[i] || '').trim();
+            if (!sid) continue;
+            const sidSel = sid.replace(/["\\]/g, '\\$&');
+            const td = tbody.querySelector(
+              `td.p3h-re-col-remark[data-remark-cell="${sidSel}"]`
+            );
+            if (!td || td.querySelector('.p3h-re-remark-textarea')) continue;
+            td.innerHTML = formatModalRemarkCellHtml(sid, estId);
+          }
+        },
+      });
+    }
+
+    prefetchModalRemarks(initWorkCtx.reEstId, items);
 
     function getVisibleItems() {
       const term = (searchInput.value || '').trim().toLowerCase();
@@ -8649,6 +8758,7 @@
         }
         if (entry.exTd) entry.exTd.innerHTML = formatModalExecCellHtml(m);
         if (entry.devTd) entry.devTd.innerHTML = formatModalDevCellHtml(m, it);
+        if (entry.remarkTd) entry.remarkTd.innerHTML = formatModalRemarkCellHtml(sid);
         if (entry.inp) {
           entry.inp.classList.toggle('p3h-re-tbe-doubled', Boolean(m && m.isDoubledTbe));
           if (m && m.isDoubledTbe) {
@@ -9497,6 +9607,7 @@
 
       tbody.innerHTML = buildModalTbodyRowsHtml(items);
       indexModalRows();
+      prefetchModalRemarks(resolveReWorkContext(document, ctx, extracted).reEstId, items);
       modalHelperBtn.textContent = currentBundle ? 'Refresh DPR & MBook' : 'Load DPR & MBook';
     }
 
@@ -11742,8 +11853,53 @@
       }
     });
 
+    let suppressModalRemarkBlur = false;
+
+    tbody.addEventListener('mousedown', (e) => {
+      if (uiState.isRunning) return;
+      const remarkActionBtn =
+        e.target && e.target.closest
+          ? e.target.closest(
+              '.p3h-re-col-remark .p3h-re-remark-cancel-btn, .p3h-re-col-remark .p3h-re-remark-save-btn, .p3h-re-col-remark .p3h-re-remark-paste-btn'
+            )
+          : null;
+      if (remarkActionBtn) {
+        const remarkTd = remarkActionBtn.closest('td.p3h-re-col-remark');
+        if (remarkTd && remarkTd.querySelector('.p3h-re-remark-textarea')) {
+          suppressModalRemarkBlur = true;
+        }
+      }
+    });
+
     tbody.addEventListener('focusout', (e) => {
       if (uiState.isRunning) return;
+      const remarkTa =
+        e.target && e.target.closest ? e.target.closest('.p3h-re-remark-textarea') : null;
+      if (remarkTa) {
+        const related = e.relatedTarget;
+        const hitRemarkBtn = Boolean(
+          related &&
+            related.closest &&
+            related.closest(
+              '.p3h-re-remark-cancel-btn, .p3h-re-remark-save-btn, .p3h-re-remark-paste-btn'
+            )
+        );
+        const wasSuppressed = suppressModalRemarkBlur;
+        suppressModalRemarkBlur = false;
+        if (wasSuppressed || hitRemarkBtn) return;
+        const remarkTd = remarkTa.closest ? remarkTa.closest('td.p3h-re-col-remark') : null;
+        if (!remarkTd) return;
+        const saveBtn = remarkTd.querySelector('.p3h-re-remark-save-btn');
+        if (saveBtn && saveBtn.disabled) return;
+        const trimmed = String(remarkTa.value || '').trim();
+        const originalText = remarkTa.getAttribute('data-orig-text') || '';
+        if (!trimmed || trimmed === originalText) {
+          restoreModalRemarkCell(remarkTd);
+        } else {
+          saveModalRemarkEditor(remarkTd);
+        }
+        return;
+      }
       const flatInp =
         e.target && e.target.closest ? e.target.closest('.p3h-re-tbe-input') : null;
       if (!flatInp || flatInp.readOnly) return;
@@ -11771,7 +11927,129 @@
       }
     });
 
+    function restoreModalRemarkCell(remarkTd, estIdOverride, sidOverride) {
+      if (!remarkTd) return;
+      const cell = remarkTd.querySelector('.p3h-re-remark-cell');
+      const estId =
+        estIdOverride ||
+        (cell && cell.getAttribute('data-p3h-remark-est')) ||
+        resolveReWorkContext(document, ctx, extracted).reEstId ||
+        '';
+      const sid =
+        sidOverride ||
+        (cell && cell.getAttribute('data-p3h-remark-sid')) ||
+        remarkTd.getAttribute('data-remark-cell') ||
+        '';
+      remarkTd.innerHTML = formatModalRemarkCellHtml(sid, estId);
+      suppressModalRemarkBlur = false;
+    }
+
+    function applyModalRemarkSaved(remarkTd, sid, estId, workCtx) {
+      if (currentBundle && currentBundle.devBySpecId instanceof Map) {
+        const devInfo = currentBundle.devBySpecId.get(sid);
+        if (devInfo) devInfo.hasRemark = true;
+      }
+      if (remarkTd) {
+        remarkTd.innerHTML = formatModalRemarkCellHtml(sid, estId);
+      }
+      suppressModalRemarkBlur = false;
+      const pageCtx =
+        estId && !workCtx.reEstId ? Object.assign({}, workCtx, { reEstId: estId }) : workCtx;
+      P3H.reRemarks?.syncRePage?.(document, currentBundle, pageCtx);
+    }
+
+    function renderModalRemarkEditor(remarkTd, estId, sid, initialText) {
+      if (!remarkTd) return;
+      const origText = String(initialText || '').trim();
+      const reRemarks = P3H.reRemarks;
+      const copied =
+        reRemarks && typeof reRemarks.getCopiedRemark === 'function'
+          ? String(reRemarks.getCopiedRemark() || '').trim()
+          : '';
+      const pasteBtnHtml = copied
+        ? '<button type="button" class="p3h-btn p3h-btn-xs p3h-re-remark-paste-btn" title="Paste copied remark">Paste</button>'
+        : '';
+      suppressModalRemarkBlur = false;
+      remarkTd.innerHTML = `
+        <div class="p3h-re-remark-cell p3h-re-remark-cell-editing" data-p3h-remark-est="${escapeHtml(
+          estId
+        )}" data-p3h-remark-sid="${escapeHtml(sid)}">
+          <textarea class="p3h-re-remark-textarea" rows="2" data-orig-text="${escapeHtml(
+            origText
+          )}" placeholder="Enter RE deviation remark..."></textarea>
+          <div class="p3h-re-remark-actions">
+            <button type="button" class="p3h-btn p3h-btn-xs p3h-btn-primary p3h-re-remark-save-btn">Save</button>
+            <button type="button" class="p3h-btn p3h-btn-xs p3h-re-remark-cancel-btn">Cancel</button>
+            ${pasteBtnHtml}
+            <span class="p3h-re-remark-status"></span>
+          </div>
+        </div>`;
+      const ta = remarkTd.querySelector('.p3h-re-remark-textarea');
+      if (ta) {
+        ta.value = String(initialText || '');
+        if (typeof ta.focus === 'function') ta.focus();
+      }
+    }
+
+    async function saveModalRemarkEditor(remarkTd) {
+      const cell = remarkTd ? remarkTd.querySelector('.p3h-re-remark-cell') : null;
+      const reRemarks = P3H.reRemarks;
+      if (!remarkTd || !cell || !reRemarks || typeof reRemarks.saveRemark !== 'function') return;
+      const workCtx = resolveReWorkContext(document, ctx, extracted);
+      const estId = cell.getAttribute('data-p3h-remark-est') || workCtx.reEstId || '';
+      const sid = cell.getAttribute('data-p3h-remark-sid') || remarkTd.getAttribute('data-remark-cell') || '';
+      const ta = remarkTd.querySelector('.p3h-re-remark-textarea');
+      const saveBtn = remarkTd.querySelector('.p3h-re-remark-save-btn');
+      const cancelBtnEl = remarkTd.querySelector('.p3h-re-remark-cancel-btn');
+      const statusEl = remarkTd.querySelector('.p3h-re-remark-status');
+      const remarks = ta ? String(ta.value || '') : '';
+      if (saveBtn) saveBtn.disabled = true;
+      if (cancelBtnEl) cancelBtnEl.disabled = true;
+      if (statusEl) statusEl.textContent = 'Saving...';
+      try {
+        await awaitBeforeServerMutation();
+        const res = await reRemarks.saveRemark({
+          estId,
+          sid,
+          remarks,
+          editable: true,
+          doc: document,
+          postForm: extractor && extractor.postForm,
+        });
+        if (!res || !res.ok) {
+          suppressModalRemarkBlur = false;
+          if (statusEl) statusEl.textContent = (res && res.error) || 'Failed to save remark';
+          if (saveBtn) saveBtn.disabled = false;
+          if (cancelBtnEl) cancelBtnEl.disabled = false;
+          return;
+        }
+        applyModalRemarkSaved(remarkTd, sid, estId, workCtx);
+      } catch (err) {
+        suppressModalRemarkBlur = false;
+        if (statusEl) statusEl.textContent = String((err && err.message) || err || 'Save failed');
+        if (saveBtn) saveBtn.disabled = false;
+        if (cancelBtnEl) cancelBtnEl.disabled = false;
+      }
+    }
+
     tbody.addEventListener('keydown', (e) => {
+      const remarkTa =
+        e.target && e.target.closest ? e.target.closest('.p3h-re-remark-textarea') : null;
+      if (remarkTa) {
+        const remarkTd = remarkTa.closest ? remarkTa.closest('td.p3h-re-col-remark') : null;
+        if (e.key === 'Enter' && (!e.shiftKey || e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          e.stopPropagation();
+          suppressModalRemarkBlur = true;
+          if (remarkTd) saveModalRemarkEditor(remarkTd);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          suppressModalRemarkBlur = true;
+          restoreModalRemarkCell(remarkTd);
+        }
+        return;
+      }
       const inp = e.target && e.target.closest ? e.target.closest('.p3h-re-tbe-input') : null;
       if (!inp) return;
       const sid = inp.getAttribute('data-specid') || '';
@@ -11829,6 +12107,196 @@
 
     tbody.addEventListener('click', (e) => {
       if (uiState.isRunning) return;
+
+      const remarkCellBtn =
+        e.target && e.target.closest
+          ? e.target.closest('.p3h-re-remark-cell-btn, .p3h-re-remark-text-editable')
+          : null;
+      if (remarkCellBtn && !remarkCellBtn.closest('.p3h-re-remark-cell-editing')) {
+        e.stopPropagation();
+        const remarkTd = remarkCellBtn.closest ? remarkCellBtn.closest('td.p3h-re-col-remark') : null;
+        const cell = remarkCellBtn.closest ? remarkCellBtn.closest('.p3h-re-remark-cell') : null;
+        const reRemarks = P3H.reRemarks;
+        if (!remarkTd || !cell || !reRemarks) return;
+        const workCtx = resolveReWorkContext(document, ctx, extracted);
+        const estId =
+          workCtx.reEstId ||
+          cell.getAttribute('data-p3h-remark-est') ||
+          remarkCellBtn.getAttribute('data-p3h-remark-est') ||
+          '';
+        const sid =
+          cell.getAttribute('data-p3h-remark-sid') ||
+          remarkTd.getAttribute('data-remark-cell') ||
+          '';
+        if (!estId || !sid) return;
+        const cachedRemark =
+          typeof reRemarks.getCachedRemark === 'function' ? reRemarks.getCachedRemark(estId, sid) : null;
+        if (cachedRemark && cachedRemark.known) {
+          renderModalRemarkEditor(remarkTd, estId, sid, cachedRemark.text || '');
+        } else if (typeof reRemarks.fetchRemark === 'function') {
+          if ('disabled' in remarkCellBtn) remarkCellBtn.disabled = true;
+          remarkCellBtn.textContent = 'Loading...';
+          (async () => {
+            try {
+              await awaitBeforeServerMutation();
+              const fetched = await reRemarks.fetchRemark({
+                estId,
+                sid,
+                editable: true,
+                postForm: extractor && extractor.postForm,
+              });
+              if (fetched && fetched.ok) {
+                renderModalRemarkEditor(remarkTd, estId, sid, fetched.text || '');
+              } else {
+                remarkTd.innerHTML = formatModalRemarkCellHtml(sid, estId);
+              }
+            } catch (_err) {
+              remarkTd.innerHTML = formatModalRemarkCellHtml(sid, estId);
+            }
+          })();
+        } else {
+          renderModalRemarkEditor(remarkTd, estId, sid, '');
+        }
+        return;
+      }
+
+      const remarkCopyBtn =
+        e.target && e.target.closest ? e.target.closest('.p3h-re-remark-copy-btn') : null;
+      if (remarkCopyBtn) {
+        e.stopPropagation();
+        const remarkTd = remarkCopyBtn.closest ? remarkCopyBtn.closest('td.p3h-re-col-remark') : null;
+        const cell = remarkCopyBtn.closest ? remarkCopyBtn.closest('.p3h-re-remark-cell') : null;
+        const reRemarks = P3H.reRemarks;
+        const workCtx = resolveReWorkContext(document, ctx, extracted);
+        const estId =
+          workCtx.reEstId ||
+          (cell && cell.getAttribute('data-p3h-remark-est')) ||
+          remarkCopyBtn.getAttribute('data-p3h-remark-est') ||
+          '';
+        const sid =
+          (cell && cell.getAttribute('data-p3h-remark-sid')) ||
+          (remarkTd && remarkTd.getAttribute('data-remark-cell')) ||
+          '';
+        const cached =
+          estId && sid && reRemarks && typeof reRemarks.getCachedRemark === 'function'
+            ? reRemarks.getCachedRemark(estId, sid)
+            : null;
+        const text = String(
+          (cached && cached.known && cached.text) ||
+            remarkCopyBtn.getAttribute('data-copy-text') ||
+            (cell && cell.getAttribute('data-p3h-remark-text')) ||
+            (cell && cell.querySelector('.p3h-re-remark-cell-text')?.textContent) ||
+            ''
+        ).trim();
+        if (!text) return;
+        const hadCopied = Boolean(
+          reRemarks && typeof reRemarks.getCopiedRemark === 'function' && reRemarks.getCopiedRemark()
+        );
+        reRemarks?.setCopiedRemark?.(text);
+        if (
+          typeof navigator !== 'undefined' &&
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === 'function'
+        ) {
+          Promise.resolve(navigator.clipboard.writeText(text)).catch(() => {});
+        }
+        if (!hadCopied) {
+          tbody.querySelectorAll('td.p3h-re-col-remark').forEach((td) => {
+            if (td.querySelector('.p3h-re-remark-textarea')) return;
+            const c = td.querySelector('.p3h-re-remark-cell');
+            const cellSid =
+              (c && c.getAttribute('data-p3h-remark-sid')) ||
+              td.getAttribute('data-remark-cell') ||
+              '';
+            const cellEstId = (c && c.getAttribute('data-p3h-remark-est')) || '';
+            if (cellSid) td.innerHTML = formatModalRemarkCellHtml(cellSid, cellEstId);
+          });
+        }
+        const freshCopyBtn = !hadCopied
+          ? remarkTd
+            ? remarkTd.querySelector('.p3h-re-remark-copy-btn')
+            : null
+          : remarkCopyBtn;
+        if (freshCopyBtn) {
+          freshCopyBtn.classList.add('p3h-re-remark-copied');
+          setTimeout(() => freshCopyBtn.classList.remove('p3h-re-remark-copied'), 1200);
+        }
+        return;
+      }
+
+      const remarkPasteBtn =
+        e.target && e.target.closest ? e.target.closest('.p3h-re-remark-paste-btn') : null;
+      if (remarkPasteBtn) {
+        e.stopPropagation();
+        suppressModalRemarkBlur = false;
+        const remarkTd = remarkPasteBtn.closest ? remarkPasteBtn.closest('td.p3h-re-col-remark') : null;
+        const cell = remarkPasteBtn.closest ? remarkPasteBtn.closest('.p3h-re-remark-cell') : null;
+        const reRemarks = P3H.reRemarks;
+        const copied =
+          reRemarks && typeof reRemarks.getCopiedRemark === 'function'
+            ? String(reRemarks.getCopiedRemark() || '').trim()
+            : '';
+        if (!remarkTd || !copied) return;
+        const openTa = remarkTd.querySelector('.p3h-re-remark-textarea');
+        if (openTa) {
+          openTa.value = copied;
+          if (typeof openTa.focus === 'function') openTa.focus();
+          return;
+        }
+        const workCtx = resolveReWorkContext(document, ctx, extracted);
+        const estId =
+          workCtx.reEstId ||
+          (cell && cell.getAttribute('data-p3h-remark-est')) ||
+          remarkPasteBtn.getAttribute('data-p3h-remark-est') ||
+          '';
+        const sid =
+          (cell && cell.getAttribute('data-p3h-remark-sid')) ||
+          remarkTd.getAttribute('data-remark-cell') ||
+          '';
+        if (!estId || !sid || !reRemarks || typeof reRemarks.saveRemark !== 'function') return;
+        remarkPasteBtn.disabled = true;
+        (async () => {
+          try {
+            await awaitBeforeServerMutation();
+            const res = await reRemarks.saveRemark({
+              estId,
+              sid,
+              remarks: copied,
+              editable: true,
+              doc: document,
+              postForm: extractor && extractor.postForm,
+            });
+            if (res && res.ok) {
+              applyModalRemarkSaved(remarkTd, sid, estId, workCtx);
+            } else {
+              remarkPasteBtn.disabled = false;
+            }
+          } catch (_err) {
+            remarkPasteBtn.disabled = false;
+          }
+        })();
+        return;
+      }
+
+      const remarkSaveBtn =
+        e.target && e.target.closest ? e.target.closest('.p3h-re-remark-save-btn') : null;
+      if (remarkSaveBtn) {
+        e.stopPropagation();
+        suppressModalRemarkBlur = false;
+        const remarkTd = remarkSaveBtn.closest ? remarkSaveBtn.closest('td.p3h-re-col-remark') : null;
+        if (remarkTd) saveModalRemarkEditor(remarkTd);
+        return;
+      }
+
+      const remarkCancelBtn =
+        e.target && e.target.closest ? e.target.closest('.p3h-re-remark-cancel-btn') : null;
+      if (remarkCancelBtn) {
+        e.stopPropagation();
+        suppressModalRemarkBlur = false;
+        const remarkTd = remarkCancelBtn.closest ? remarkCancelBtn.closest('td.p3h-re-col-remark') : null;
+        restoreModalRemarkCell(remarkTd);
+        return;
+      }
 
       const mbPendBtn =
         e.target && e.target.closest ? e.target.closest('.p3h-re-mb-pending-btn') : null;
@@ -12380,6 +12848,7 @@
       if (existingHelper) existingHelper.remove();
       if (uiState.modalActive && !uiState.isRunning) closeReBatchModal(true);
       uiState.lastBtnSig = '';
+      uiState.lastRemarkSyncSig = '';
       return;
     }
 
@@ -12409,12 +12878,33 @@
     let btn = document.getElementById('p3h-re-batch-btn');
     let helperBtn = document.getElementById('p3h-re-helper-btn');
 
-    if (hasBundle && totalCount > 0) {
-      if (uiState.inlineHelpersHidden) {
-        clearInlineReHelpers(document);
-      } else if (!uiState.modalActive) {
-        renderInlineReHelpers(document, cached.bundle);
+    if (totalCount > 0 && !uiState.modalActive) {
+      const hasRemarksApi = Boolean(
+        P3H.reRemarks && typeof P3H.reRemarks.syncRePage === 'function'
+      );
+      const remarkSyncSig = `${cached.ctx.reEstId || ''}|${cached.ctx.headId || ''}|${totalCount}|${
+        hasBundle ? cached.bundle.fetchedAt : 0
+      }`;
+      const shouldSyncRemarks = hasRemarksApi && remarkSyncSig !== uiState.lastRemarkSyncSig;
+      if (shouldSyncRemarks) {
+        uiState.lastRemarkSyncSig = remarkSyncSig;
       }
+      if (hasBundle) {
+        if (uiState.inlineHelpersHidden) {
+          clearInlineReHelpers(document);
+          if (shouldSyncRemarks) {
+            P3H.reRemarks.syncRePage(document, cached.bundle, cached.ctx);
+          }
+        } else {
+          renderInlineReHelpers(document, cached.bundle, cached.ctx, {
+            skipRemarkSync: !shouldSyncRemarks,
+          });
+        }
+      } else if (shouldSyncRemarks) {
+        P3H.reRemarks.syncRePage(document, null, cached.ctx);
+      }
+    } else if (hasBundle && totalCount > 0 && uiState.inlineHelpersHidden) {
+      clearInlineReHelpers(document);
     }
 
     scheduleIdleAutoPrefetch(document, bridgeCtx, extracted, hasBundle);
@@ -12666,6 +13156,7 @@
     getCachedItemTbe,
     syncExternalTbeMutation,
     openStandaloneTbeSplitModal,
+    syncReTriggerButton,
   });
 
   P3H.reBatch = reBatchApi;

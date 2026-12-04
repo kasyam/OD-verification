@@ -39,8 +39,10 @@
       "resources": [
         "register.js",
         "re-batch.js",
+        "re-remarks.js",
         "embook-re-tbe.js",
-        "embook-extra-items.js"
+        "embook-extra-items.js",
+        "embook-prev-measurements.js"
       ],
       "matches": [
         "https://price3.kerala.gov.in/*"

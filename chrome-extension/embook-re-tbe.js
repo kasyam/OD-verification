@@ -37,11 +37,20 @@
     P3H.extractor || (typeof require === 'function' ? require('./extractor.js') : null);
   const reBatch =
     P3H.reBatch || (typeof require === 'function' ? require('./re-batch.js') : null);
+  function getReRemarks() {
+    if (P3H.reRemarks) return P3H.reRemarks;
+    if (typeof require === 'function') {
+      try {
+        return require('./re-remarks.js');
+      } catch (_e) {
+        return null;
+      }
+    }
+    return null;
+  }
 
   const QTY_EPS = 0.0005;
-  const EMB_INTERNAL_SELECTOR =
-    (shared && shared.P3H_UI_INTERNAL_SELECTOR) ||
-    '#p3h-emb-tbe-bar, .p3h-emb-tbe-bar, #p3h-emb-tbe-modal, #p3h-re-modal-overlay, #p3h-toolbar, #p3h-drawer, .p3h-emb-item-helper, #p3h-emb-totals-bar, .p3h-emb-totals-bar, #p3h-emb-extra-modal, .p3h-emb-extra-modal';
+  const EMB_INTERNAL_SELECTOR = shared.P3H_UI_INTERNAL_SELECTOR;
 
   const EMPTY_RE_INFO = Object.freeze({
     ok: true,
@@ -173,16 +182,37 @@
     }
   }
 
+  const ONCLICK_REGEX_CACHE = new Map();
+  let cachedDomParser = null;
+
+  function parseHtmlDoc(raw) {
+    if (typeof DOMParser === 'undefined') return null;
+    if (!cachedDomParser) cachedDomParser = new DOMParser();
+    return cachedDomParser.parseFromString(String(raw || ''), 'text/html');
+  }
+
   function extractCallArgs(onclickStr, fnName) {
     if (extractor && typeof extractor.extractArgsFromOnclick === 'function') {
       return extractor.extractArgsFromOnclick(onclickStr, fnName) || [];
     }
-    const m = String(onclickStr || '').match(new RegExp(`\\b${fnName}\\s*\\(([^)]*)\\)`, 'i'));
+    const re =
+      shared && typeof shared.getCachedRegex === 'function'
+        ? shared.getCachedRegex(
+            ONCLICK_REGEX_CACHE,
+            fnName,
+            () => new RegExp(`\\b${fnName}\\s*\\(([^)]*)\\)`, 'i')
+          )
+        : new RegExp(`\\b${fnName}\\s*\\(([^)]*)\\)`, 'i');
+    const m = String(onclickStr || '').match(re);
     if (!m) return [];
     const out = [];
-    const re = /['"]([^'"]*)['"]|\b(\d+)\b/g;
-    let tok = null;
-    while ((tok = re.exec(m[1]))) out.push(tok[1] !== undefined ? tok[1] : tok[2]);
+    const parts = m[1].split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i].trim();
+      if (!part && parts.length === 1) continue;
+      const unquoted = part.replace(/^(['"])(.*)\1$/, '$2');
+      out.push(unquoted);
+    }
     return out;
   }
 
@@ -453,18 +483,25 @@
     }
     if (!out.headspecid && rightPane) {
       const rightTriggers = rightPane.querySelectorAll(
-        '[onclick*="callmbookmeasurementtab"], [onclick*="callnewmeasurementright"], [onclick*="delete_measurement"]'
+        '[onclick*="callmbookmeasurementtab"], [onclick*="callnewmeasurementright"], [onclick*="delete_measurement"], [onclick*="callembookprevioustab"], [onclick*="edit_measurement"], [onclick*="rowExpand"]'
       );
+      const specExtractors = [
+        ['callmbookmeasurementtab', 1],
+        ['callembookprevioustab', 1],
+        ['edit_measurement', 1],
+        ['delete_measurement_common', 0],
+        ['callmbookmeasurementtabsave', 0],
+        ['rowExpand', 2],
+        ['callnewmeasurementright', 0],
+        ['delete_measurement', 0],
+      ];
       for (let i = 0; i < rightTriggers.length && !out.headspecid; i++) {
         const oc = rightTriggers[i].getAttribute('onclick') || '';
-        const mbTabArgs = extractCallArgs(oc, 'callmbookmeasurementtab');
-        if (mbTabArgs[1] && /^\d+$/.test(mbTabArgs[1])) out.headspecid = mbTabArgs[1];
-        else {
-          const newArgs = extractCallArgs(oc, 'callnewmeasurementright');
-          if (newArgs[0] && /^\d+$/.test(newArgs[0])) out.headspecid = newArgs[0];
-          else {
-            const delArgs = extractCallArgs(oc, 'delete_measurement');
-            if (delArgs[0] && /^\d+$/.test(delArgs[0])) out.headspecid = delArgs[0];
+        for (let j = 0; j < specExtractors.length && !out.headspecid; j++) {
+          const [fnName, argIdx] = specExtractors[j];
+          const args = extractCallArgs(oc, fnName);
+          if (args[argIdx] && /^\d+$/.test(args[argIdx])) {
+            out.headspecid = args[argIdx];
           }
         }
       }
@@ -575,7 +612,18 @@
       };
     }
 
-    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    const doc = parseHtmlDoc(raw);
+    if (!doc) {
+      return {
+        ok: false,
+        error: 'DOMParser unavailable',
+        editableList: [],
+        candidates: [],
+        approvedList: [],
+        latestApprovedRe: null,
+        needsBasicCheck: false,
+      };
+    }
     const triggers = Array.from(
       doc.querySelectorAll(
         '[onclick*="call_revisedEstimation"], [onclick*="call_revised_estimation"], [onclick*="call_basic_revised_estimation"]'
@@ -743,10 +791,17 @@
     let cur = el;
     while (cur && cur !== rootEl) {
       const id = String(cur.id || '');
-      if (id === 'mbookmeasurementtabcheckmeasure' || id === 'pt-specifications2') {
+      if (
+        id === 'mbookmeasurementtabcheckmeasure' ||
+        id === 'pt-specifications2' ||
+        id === 'p3h-emb-prev-modal'
+      ) {
         return true;
       }
       const cls = String(cur.className || '');
+      if (/\bp3h-emb-prev-(?:ui|modal)\b/.test(cls)) {
+        return true;
+      }
       if (/\btab-pane\b/.test(cls) && !/\bactive\b/.test(cls)) {
         return true;
       }
@@ -1090,6 +1145,20 @@
       }
     };
 
+    const next = sessionQueue.then(runTask, runTask);
+    sessionQueue = next.then(
+      () => {},
+      () => {}
+    );
+    return next;
+  }
+
+  /**
+   * Serializes a read-only task on the shared session queue without restoring
+   * active heading context.
+   */
+  function runSerializedTask(fn) {
+    const runTask = () => Promise.resolve().then(() => fn());
     const next = sessionQueue.then(runTask, runTask);
     sessionQueue = next.then(
       () => {},
@@ -1715,7 +1784,8 @@
       }
     }
     if (!specHtml) return { ok: true, rateMap: new Map() };
-    const parsedDoc = new DOMParser().parseFromString(specHtml, 'text/html');
+    const parsedDoc = parseHtmlDoc(specHtml);
+    if (!parsedDoc) return { ok: true, rateMap: new Map() };
     const extracted = reBatch.extractReSpecItems(parsedDoc);
     const rateMap = extractRatesFromReItems(extracted && extracted.items);
     if (rateMap.size === 0 && typeof parsedDoc.querySelectorAll === 'function') {
@@ -2278,12 +2348,57 @@
     }
   }
 
+  async function ensureSpecRemarkFetched(ctx, remarkEstId, editable, postForm, force) {
+    const remarksApi = getReRemarks();
+    if (!remarksApi || typeof remarksApi.fetchRemark !== 'function' || !remarkEstId || !ctx || !ctx.headspecid) {
+      return;
+    }
+    const cached =
+      !force && typeof remarksApi.getCachedRemark === 'function'
+        ? remarksApi.getCachedRemark(remarkEstId, ctx.headspecid)
+        : null;
+    if (cached && cached.known) return;
+    try {
+      await remarksApi.fetchRemark({
+        estId: remarkEstId,
+        sid: ctx.headspecid,
+        editable,
+        postForm,
+        force: Boolean(force),
+        sessionRunner: (opts, fn) =>
+          withReSessionFromEmbook(
+            ctx,
+            (opts && (opts.estMainId || opts.estId)) || remarkEstId,
+            { postForm, mutate: false },
+            fn
+          ),
+      });
+    } catch (_remarkErr) {}
+  }
+
   async function loadTbeForSpec(ctx, reInfo, force) {
-    if (!ctx || !ctx.headspecid || !reInfo || !reInfo.reEstId) return null;
-    const key = `${reInfo.reEstId}|${ctx.headspecid}`;
+    if (!ctx || !ctx.headspecid || !reInfo) return null;
+    const editableEstId = reInfo.reEstId || '';
+    const readonlyEstId =
+      !editableEstId && reInfo.latestApprovedRe && reInfo.latestApprovedRe.reEstId
+        ? reInfo.latestApprovedRe.reEstId
+        : '';
+    if (!editableEstId && !readonlyEstId) return null;
+    if (!editableEstId) {
+      const postForm = getPostForm();
+      if (postForm) {
+        await ensureSpecRemarkFetched(ctx, readonlyEstId, false, postForm, Boolean(force));
+      }
+      return null;
+    }
+    const key = `${editableEstId}|${ctx.headspecid}`;
     if (force) {
       uiState.tbeByKey.delete(key);
     } else if (uiState.tbeByKey.has(key)) {
+      const postForm = getPostForm();
+      if (postForm) {
+        await ensureSpecRemarkFetched(ctx, editableEstId, true, postForm, false);
+      }
       return uiState.tbeByKey.get(key);
     }
     if (uiState.tbeInFlight.has(key)) {
@@ -2298,9 +2413,25 @@
       try {
         const res = await withReSessionFromEmbook(
           ctx,
-          reInfo.reEstId,
+          editableEstId,
           { postForm, mutate: false },
-          () => reBatch.fetchItemTbeDetails(ctx.headspecid, { postForm })
+          async () => {
+            const tbeRes = await reBatch.fetchItemTbeDetails(ctx.headspecid, { postForm });
+            const remarksApi = getReRemarks();
+            if (remarksApi && typeof remarksApi.fetchRemark === 'function') {
+              try {
+                await remarksApi.fetchRemark({
+                  estId: editableEstId,
+                  sid: ctx.headspecid,
+                  editable: true,
+                  inActiveSession: true,
+                  postForm,
+                  force: Boolean(force),
+                });
+              } catch (_remarkErr) {}
+            }
+            return tbeRes;
+          }
         );
         if (res && res.ok) {
           uiState.tbeByKey.set(key, res);
@@ -2350,16 +2481,20 @@
     return nextDetails;
   }
 
-  function setBarStatus(doc, text, tone) {
-    uiState.statusText = text || '';
-    uiState.statusTone = tone || '';
+  function setBarStatus(doc, text, tone, persist = true) {
+    const nextText = text || '';
+    const nextTone = tone || '';
+    if (persist) {
+      uiState.statusText = nextText;
+      uiState.statusTone = nextTone;
+    }
     const el = doc && doc.getElementById('p3h-emb-tbe-status');
     if (!el) return;
-    el.textContent = uiState.statusText;
+    el.textContent = nextText;
     el.className =
       'p3h-emb-tbe-status p3h-re-mb-status' +
-      (tone ? ` p3h-emb-tbe-status-${tone} p3h-re-mb-status-${tone}` : '');
-    el.style.display = uiState.statusText ? 'inline-block' : 'none';
+      (nextTone ? ` p3h-emb-tbe-status-${nextTone} p3h-re-mb-status-${nextTone}` : '');
+    el.style.display = nextText ? 'inline-block' : 'none';
   }
 
   async function runLockedReMutation(doc, ctx, reInfo, fn) {
@@ -2579,9 +2714,29 @@
     });
   }
 
+  const PANE_HOST_CLASS = 'p3h-emb-pane-host';
+
+  function setPaneHostClass(el, active) {
+    if (!el) return;
+    if (el.classList && typeof el.classList.add === 'function' && typeof el.classList.remove === 'function') {
+      if (active) {
+        if (!el.classList.contains(PANE_HOST_CLASS)) el.classList.add(PANE_HOST_CLASS);
+      } else if (el.classList.contains(PANE_HOST_CLASS)) {
+        el.classList.remove(PANE_HOST_CLASS);
+      }
+      return;
+    }
+    const cls = String(el.className || '')
+      .split(/\s+/)
+      .filter((c) => c && c !== PANE_HOST_CLASS);
+    if (active) cls.push(PANE_HOST_CLASS);
+    el.className = cls.join(' ');
+  }
+
   function ensureBarMount(doc) {
     const rightPane = doc && doc.querySelector('#pt-slide-right');
     if (!rightPane) return null;
+    setPaneHostClass(rightPane, true);
     let bar = doc.getElementById('p3h-emb-tbe-bar');
     if (bar && bar.parentElement !== rightPane) {
       bar.remove();
@@ -2630,8 +2785,14 @@
     uiState.renderCtx = null;
     uiState.lastInputSyncSig = '';
     uiState.tbeInputManualOverride = false;
+    const remarksApi = getReRemarks();
+    if (remarksApi && typeof remarksApi.removeEmbookStrip === 'function') {
+      remarksApi.removeEmbookStrip(doc);
+    }
     const bar = doc && doc.getElementById('p3h-emb-tbe-bar');
+    const rightPane = (bar && bar.parentElement) || (doc && doc.querySelector('#pt-slide-right'));
     if (bar) bar.remove();
+    setPaneHostClass(rightPane, false);
   }
 
   function updateTbePrefillDom(doc, ctx, reInfo, tbeData) {
@@ -2677,6 +2838,7 @@
 
     const hasEditableRe = Boolean(reInfo && reInfo.ok && reInfo.reEstId);
     const tbeLoaded = Boolean(tbeData && tbeData.ok);
+    const tbeFailed = Boolean(tbeData && tbeData.ok === false);
     const currentTbe = tbeLoaded ? (tbeData.tbeQty !== null ? tbeData.tbeQty : 0) : null;
     const isDetailed = Boolean(tbeData && tbeData.hasDetailed);
     const headCount = tbeData && Array.isArray(tbeData.headDetails) ? tbeData.headDetails.length : 0;
@@ -2724,7 +2886,59 @@
     if (splitBtn) splitBtn.disabled = editDisabled;
 
     updateTbePrefillDom(doc, ctx, reInfo, tbeData);
-    setBarStatus(doc, uiState.statusText, uiState.statusTone);
+    if (tbeFailed && !uiState.statusText) {
+      setBarStatus(doc, tbeData.error || 'Failed to load TBE', 'err', false);
+    } else {
+      setBarStatus(doc, uiState.statusText, uiState.statusTone);
+    }
+
+    const remarksApi = getReRemarks();
+    const remarkEstId = hasEditableRe
+      ? reInfo.reEstId
+      : (reInfo && reInfo.latestApprovedRe && reInfo.latestApprovedRe.reEstId) || '';
+    if (
+      remarksApi &&
+      typeof remarksApi.renderEmbookStrip === 'function' &&
+      remarkEstId &&
+      ctx &&
+      ctx.headspecid
+    ) {
+      let remarkBar = bar.querySelector('.p3h-re-remark-bar');
+      if (!remarkBar) {
+        remarkBar = doc.createElement('div');
+        remarkBar.className = 'p3h-re-remark-bar';
+        bar.appendChild(remarkBar);
+      }
+      remarksApi.renderEmbookStrip(remarkBar, ctx, reInfo, null, {
+        doc,
+        estId: remarkEstId,
+        editable: hasEditableRe,
+        autoFetch: !hasEditableRe || tbeLoaded,
+        postForm: getPostForm(),
+        postBatchWave: null,
+        sessionRunner: (opts, fn) =>
+          withReSessionFromEmbook(
+            ctx,
+            (opts && (opts.estMainId || opts.estId)) || remarkEstId,
+            { postForm: getPostForm(), mutate: false },
+            fn
+          ),
+        onSaved: () => {
+          const rc = uiState.renderCtx;
+          if (rc) renderBar(rc.doc, rc.ctx, rc.reInfo, rc.tbeData);
+        },
+      });
+    } else if (remarksApi && typeof remarksApi.removeEmbookStrip === 'function') {
+      remarksApi.removeEmbookStrip(doc);
+    }
+  }
+
+  function refreshBarForRemarks() {
+    const rc = uiState.renderCtx;
+    if (!rc || !rc.doc || typeof rc.doc.getElementById !== 'function') return false;
+    if (!rc.doc.getElementById('p3h-emb-tbe-bar')) return false;
+    renderBar(rc.doc, rc.ctx, rc.reInfo, rc.tbeData);
+    return true;
   }
 
   function buildValuationCache(ctx) {
@@ -2806,6 +3020,7 @@
   function ensureTotalsBarMount(doc) {
     const leftPane = doc && doc.querySelector('#pt-slide-left');
     if (!leftPane) return null;
+    setPaneHostClass(leftPane, true);
     let bar = doc.getElementById('p3h-emb-totals-bar');
     if (bar && bar.parentElement !== leftPane) {
       bar.remove();
@@ -2871,7 +3086,9 @@
 
   function removeTotalsBarMount(doc) {
     const bar = doc && doc.getElementById('p3h-emb-totals-bar');
+    const leftPane = (bar && bar.parentElement) || (doc && doc.querySelector('#pt-slide-left'));
     if (bar) bar.remove();
+    setPaneHostClass(leftPane, false);
   }
 
   function updateTotalsBarO1(doc, ctx, reInfo) {
@@ -3229,6 +3446,9 @@
       removeBarMount(doc);
       removeTotalsBarMount(doc);
       clearEmbookLeftQtyChips(doc);
+      if (P3H.embookPrevMeasurements && typeof P3H.embookPrevMeasurements.unmount === 'function') {
+        P3H.embookPrevMeasurements.unmount(doc);
+      }
       return;
     }
 
@@ -3299,6 +3519,10 @@
       : null;
     if (cachedSanctioned && cachedSanctioned.ok) {
       renderEmbookLeftQtyChips(doc, cachedSanctioned);
+    }
+
+    if (P3H.embookPrevMeasurements && typeof P3H.embookPrevMeasurements.syncNow === 'function') {
+      P3H.embookPrevMeasurements.syncNow(doc);
     }
 
     if (ctx.headingTransitionPending) {
@@ -3426,10 +3650,7 @@
         if (t && t.closest && t.closest(EMB_INTERNAL_SELECTOR)) continue;
         const added = m.addedNodes || [];
         const removed = m.removedNodes || [];
-        if (added.length === 0 && removed.length === 0) {
-          scheduleSync(document);
-          return;
-        }
+        if (added.length === 0 && removed.length === 0) continue;
         for (let a = 0; a < added.length; a++) {
           if (!isInternalEmbookNode(added[a])) {
             scheduleSync(document);
@@ -3471,8 +3692,10 @@
     computeDeductPreview,
     computeMbookValuation,
     invalidateWorkCaches,
+    runSerializedTask,
     withReSessionFromEmbook,
     isInternalEmbookNode,
+    refreshBarForRemarks,
     syncNow,
     scheduleSync,
     flushPendingTasks,

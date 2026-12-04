@@ -81,7 +81,7 @@
   }
 
   const P3H_UI_INTERNAL_SELECTOR =
-    '#p3h-toolbar, #p3h-drawer, #p3h-drawer-backdrop, #p3h-register-modal, .p3h-cell-meta, #p3h-re-modal-overlay, #p3h-re-split-backdrop, #p3h-re-batch-btn, .p3h-re-trigger-btn, #p3h-re-helper-btn, .p3h-re-helper-btn, .p3h-re-item-helper, #p3h-emb-tbe-bar, .p3h-emb-tbe-bar, #p3h-emb-tbe-modal, .p3h-emb-item-helper, #p3h-emb-totals-bar, .p3h-emb-totals-bar, #p3h-emb-extra-modal, .p3h-emb-extra-modal';
+    '#p3h-toolbar, #p3h-drawer, #p3h-drawer-backdrop, #p3h-register-modal, .p3h-cell-meta, #p3h-re-modal-overlay, #p3h-re-split-backdrop, #p3h-re-batch-btn, .p3h-re-trigger-btn, #p3h-re-helper-btn, .p3h-re-helper-btn, .p3h-re-item-helper, #p3h-emb-tbe-bar, .p3h-emb-tbe-bar, #p3h-emb-tbe-modal, .p3h-emb-item-helper, #p3h-emb-totals-bar, .p3h-emb-totals-bar, #p3h-emb-extra-modal, .p3h-emb-extra-modal, .p3h-re-remark-slot, .p3h-re-remark-bar, .p3h-re-remark-head-bar, .p3h-re-remark-cf-banner, #p3h-emb-prev-tab-item, #p3h-emb-prev-modal, .p3h-emb-prev-modal, .p3h-emb-prev-ui';
 
   const sharedApi = Object.freeze({
     escapeHtml,

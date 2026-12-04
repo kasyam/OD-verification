@@ -29,6 +29,7 @@
   const SESSION_ERR_RE = /SESSION_EXPIRED|NO_TOKEN/i;
 
   let activeModalHandle = null;
+  let cachedDomParser = null;
   const memoryCatalogCache = new Map();
 
   function clearMemoryCatalogCache() {
@@ -205,7 +206,8 @@
   function parseHtmlDoc(html) {
     const raw = String(html || '');
     if (typeof DOMParser !== 'undefined') {
-      return new DOMParser().parseFromString(raw, 'text/html');
+      if (!cachedDomParser) cachedDomParser = new DOMParser();
+      return cachedDomParser.parseFromString(raw, 'text/html');
     }
     if (hasDocument && document.implementation && typeof document.implementation.createHTMLDocument === 'function') {
       const doc = document.implementation.createHTMLDocument('');

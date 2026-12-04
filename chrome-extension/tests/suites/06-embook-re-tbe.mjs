@@ -3489,4 +3489,276 @@ export async function run(ctx) {
       assert.equal(capturedSignals[1].aborted, true, 'Closing modal mid-fetch must abort active fetch signal');
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // 17. e-MBook Pane Host Flex Class & Versatile CSS Tokens / Rules
+  // ---------------------------------------------------------------------------
+  {
+    const docHost = parseRichHtml(
+      buildEmbookPageHtml({
+        rightHtml: `
+          <div id="tabsContent">
+            <input type="hidden" id="esthead_sepcid" value="2205507562919">
+            <form id="addmeasurementtabsaveform">
+              <input name="eMbookMeasurementsPojoItems[0].measuredquantity" value="0">
+            </form>
+          </div>
+        `,
+      })
+    );
+    const sbHost = createContentScriptVm({
+      document: docHost,
+      confirm: () => true,
+      p3h: {
+        db: ctx.db,
+        extractor: {
+          ...extractor,
+          postForm: async (ep) => {
+            if (ep === 'showReList.pro') return '<table></table>';
+            if (ep === 'embookAE_pending_head.pro') return '<table id="pt-specifications"></table>';
+            return '';
+          },
+        },
+        reBatch,
+      },
+      scripts: ['embook-re-tbe.js'],
+    });
+    await sbHost.__P3H__.embookReTbe.syncNow();
+    await sbHost.__P3H__.embookReTbe.flushPendingTasks();
+
+    const leftPane = docHost.getElementById('pt-slide-left');
+    const rightPane = docHost.getElementById('pt-slide-right');
+    assert.ok(docHost.getElementById('p3h-emb-totals-bar'), 'Expected #p3h-emb-totals-bar mounted in #pt-slide-left');
+    assert.ok(docHost.getElementById('p3h-emb-tbe-bar'), 'Expected #p3h-emb-tbe-bar mounted in #pt-slide-right');
+    assert.equal(
+      leftPane.classList.contains('p3h-emb-pane-host'),
+      true,
+      '#pt-slide-left must get p3h-emb-pane-host when #p3h-emb-totals-bar mounts'
+    );
+    assert.equal(
+      rightPane.classList.contains('p3h-emb-pane-host'),
+      true,
+      '#pt-slide-right must get p3h-emb-pane-host when #p3h-emb-tbe-bar mounts'
+    );
+
+    // Deselecting spec removes #p3h-emb-tbe-bar and p3h-emb-pane-host from #pt-slide-right only
+    rightPane.innerHTML = '<h3>** No Spec selected **</h3>';
+    await sbHost.__P3H__.embookReTbe.syncNow();
+    await sbHost.__P3H__.embookReTbe.flushPendingTasks();
+    assert.equal(docHost.getElementById('p3h-emb-tbe-bar'), null, '#p3h-emb-tbe-bar must unmount when no spec selected');
+    assert.equal(
+      rightPane.classList.contains('p3h-emb-pane-host'),
+      false,
+      '#pt-slide-right must lose p3h-emb-pane-host when #p3h-emb-tbe-bar unmounts'
+    );
+    assert.equal(
+      leftPane.classList.contains('p3h-emb-pane-host'),
+      true,
+      '#pt-slide-left must keep p3h-emb-pane-host while totals bar remains mounted'
+    );
+
+    // Leaving e-MBook workspace removes #p3h-emb-totals-bar and p3h-emb-pane-host from #pt-slide-left
+    const specTbl = docHost.getElementById('pt-specifications');
+    if (specTbl) specTbl.remove();
+    await sbHost.__P3H__.embookReTbe.syncNow();
+    await sbHost.__P3H__.embookReTbe.flushPendingTasks();
+    assert.equal(docHost.getElementById('p3h-emb-totals-bar'), null, '#p3h-emb-totals-bar must unmount outside e-MBook');
+    assert.equal(
+      leftPane.classList.contains('p3h-emb-pane-host'),
+      false,
+      '#pt-slide-left must lose p3h-emb-pane-host when #p3h-emb-totals-bar unmounts'
+    );
+
+    // Verify overlay.css contains flex-column pane constraints, design tokens, totals-bar chip rules, and zero :has()
+    const cssText = ctx.readExtSourceCached('overlay.css');
+    assert.match(cssText, /--p3h-accent:/, 'overlay.css must define --p3h-accent token');
+    assert.match(cssText, /#pt-slide-left\.p3h-emb-pane-host/, 'overlay.css must constrain #pt-slide-left.p3h-emb-pane-host');
+    assert.match(cssText, />\s*\.pt-slide-wrapper/, 'overlay.css must constrain > .pt-slide-wrapper under flex pane host');
+    assert.match(cssText, /\.p3h-emb-rate-badge/, 'overlay.css must style .p3h-emb-rate-badge');
+    assert.match(cssText, /\.p3h-emb-total-pill/, 'overlay.css must style .p3h-emb-total-pill');
+    assert.equal(/:has\s*\(/i.test(cssText), false, 'overlay.css must not use :has() selector overhead');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 18. Concurrent e-MBook TBE + RE Remarks AB-BA Deadlock Regression & Error Surfacing
+  // ---------------------------------------------------------------------------
+  {
+    const docDl = parseRichHtml(
+      buildEmbookPageHtml({
+        specId: '22104161117708',
+        headId: '2205297214040',
+        activityId: '225011599',
+        reEstMainId: '229211789',
+        specTotal: '8.0',
+        unit: 'no',
+        rightHtml: `
+          <div id="tabsContent">
+            <div id="m2" class="tab-pane active show">
+              <table id="pt-specifications2"><tbody>
+                <tr class="pt-sp-top bg-grey">
+                  <td><input type="checkbox" name="mcheadheckbox" value="26337558717"></td>
+                  <td>MGN: 1.18.1 <a id="rowex1" onclick="rowExpand(this.id,'26337558717','22104161117708','225011599')"></a></td>
+                  <td colspan="5">Normal Measurement</td>
+                  <td>03-12-2026</td>
+                  <td>Asset :</td>
+                </tr>
+              </tbody></table>
+            </div>
+          </div>
+        `,
+      })
+    );
+    const dlCalls = [];
+    let currentTbeVal = '10.000';
+    const postFormDl = async (ep, params) => {
+      dlCalls.push({ ep, params });
+      if (ep === 'showReList.pro') {
+        return `<table><tbody>
+          <tr>
+            <td>RE 2</td><td>Work RE 2</td><td>New</td>
+            <td><a onclick="call_revised_estimation_basic('tok','2645816456')">Edit</a></td>
+          </tr>
+        </tbody></table>`;
+      }
+      if (ep === 'revised_estimation_basic_details.pro') {
+        return '<a onclick="updateREMbookMeasurements(\'22104161117708\')">Edit</a>';
+      }
+      if (ep === 'revised_estimation.pro' || ep === 'change_re_heading.pro' || ep === 'embookAE_pending_head.pro') {
+        return '<table id="pt-specifications"></table>';
+      }
+      if (ep === 'call_to_be_executed.pro') {
+        return `
+          <table id="measureTable">
+            <tbody id="measure9001">
+              <tr id="measurement9001"><td colspan="10">1_1_1</td></tr>
+              <tr>
+                <td>1</td>
+                <td><input id="itemDesc9001-1" value=""></td>
+                <td><input id="itemN9001-1" value="${currentTbeVal}"></td>
+                <td><input id="itemLength9001-1" value=""></td>
+                <td><input id="itemBreadth9001-1" value=""></td>
+                <td><input id="itemDepth9001-1" value=""></td>
+                <td><input id="itemCoeff9001-1" value=""></td>
+                <td>${currentTbeVal}</td>
+                <td>no</td>
+              </tr>
+            </tbody>
+          </table>
+          <span id="measrementTotal">${currentTbeVal}</span>
+          <a onclick="re_to_be_executed('22104161117708')"></a>
+          <input type="checkbox" name="measurementcheckbox" value="9001">
+        `;
+      }
+      if (ep === 'add_re_spec_remark.pro') {
+        return '<div class="modal-body"><textarea id="estSPecRemark">Site condition remark</textarea></div>';
+      }
+      if (ep === 'revised_estimation_edit_measurement.pro') {
+        return '<form id="estimation_measurement"></form><a onclick="save_re_to_be_executed_edit(\'9001\')"></a>';
+      }
+      if (ep === 'save_re_to_be_executed_edit.pro') {
+        currentTbeVal = String(params.grandtotal || '5.000');
+        return JSON.stringify({ busstatus: 'T', message: 'Saved', url: 'call_to_be_executed.pro' });
+      }
+      if (ep === 'approvedEstimationView.pro' || ep === 'showApprovedHeadSpecs.pro') {
+        return '<table id="pt-specifications"></table>';
+      }
+      return '';
+    };
+
+    const sbDl = createContentScriptVm({
+      document: docDl,
+      confirm: () => true,
+      p3h: {
+        db: ctx.db,
+        extractor: { ...extractor, postForm: postFormDl },
+        reBatch,
+      },
+      scripts: ['re-remarks.js', 'embook-re-tbe.js'],
+    });
+
+    const syncRace = Promise.race([
+      (async () => {
+        await sbDl.__P3H__.embookReTbe.syncNow();
+        await sbDl.__P3H__.embookReTbe.flushPendingTasks();
+        return 'ok';
+      })(),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 1500)),
+    ]);
+    assert.equal(
+      await syncRace,
+      'ok',
+      'embookReTbe.syncNow() must NOT deadlock with reRemarks.renderEmbookStrip/fetchRemark'
+    );
+
+    const valEl = docDl.getElementById('p3h-emb-tbe-val');
+    const inpEl = docDl.getElementById('p3h-emb-tbe-input');
+    const saveBtn = docDl.getElementById('p3h-emb-tbe-save');
+    const splitBtn = docDl.getElementById('p3h-emb-tbe-split');
+    assert.equal(valEl.textContent, '10.000', 'TBE value must load instead of staying "..."');
+    assert.equal(inpEl.disabled, false, 'TBE input must be enabled after sync');
+    assert.equal(saveBtn.disabled, false, 'TBE Save button must be enabled after sync');
+    assert.equal(splitBtn.disabled, false, 'TBE Split button must be enabled after sync');
+    assert.ok(
+      dlCalls.some((c) => c.ep === 'call_to_be_executed.pro' && c.params.headspecid === '22104161117708'),
+      'Expected call_to_be_executed.pro for active spec 22104161117708'
+    );
+
+    // Editing and saving TBE quantity in the bar must succeed cleanly
+    inpEl.value = '5';
+    inpEl.dispatchEvent({ type: 'input', target: inpEl, bubbles: true });
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 30));
+    await sbDl.__P3H__.embookReTbe.flushPendingTasks();
+    assert.equal(valEl.textContent, '5.000', 'Saving TBE input from bar must update TBE value to 5.000');
+
+    // Error surfacing: failed TBE fetch must show error status instead of staying "..."
+    const docErr = parseRichHtml(
+      buildEmbookPageHtml({
+        specId: '22104161117709',
+        headId: '2205297214040',
+        activityId: '225011599',
+        reEstMainId: '229211789',
+        rightHtml: `
+          <div id="tabsContent">
+            <div id="m2" class="tab-pane active show">
+              <input type="hidden" id="esthead_sepcid" value="22104161117709">
+              <form id="addmeasurementtabsaveform"></form>
+            </div>
+          </div>
+        `,
+      })
+    );
+    const sbErr = createContentScriptVm({
+      document: docErr,
+      confirm: () => true,
+      p3h: {
+        db: ctx.db,
+        extractor: {
+          ...extractor,
+          postForm: async (ep) => {
+            if (ep === 'showReList.pro') {
+              return `<table><tbody><tr><td>RE 2</td><td>Work RE 2</td><td>New</td><td><a onclick="call_revised_estimation_basic('tok','2645816456')">Edit</a></td></tr></tbody></table>`;
+            }
+            if (ep === 'revised_estimation_basic_details.pro') {
+              return '<a onclick="updateREMbookMeasurements(\'22104161117709\')">Edit</a>';
+            }
+            if (ep === 'call_to_be_executed.pro') {
+              throw new Error('HTTP 500');
+            }
+            return '<table id="pt-specifications"></table>';
+          },
+        },
+        reBatch,
+      },
+      scripts: ['re-remarks.js', 'embook-re-tbe.js'],
+    });
+    await sbErr.__P3H__.embookReTbe.syncNow();
+    await sbErr.__P3H__.embookReTbe.flushPendingTasks();
+    assert.equal(docErr.getElementById('p3h-emb-tbe-val').textContent, '...');
+    assert.ok(
+      docErr.getElementById('p3h-emb-tbe-status').textContent.includes('HTTP 500'),
+      'Expected TBE fetch failure message surfaced in #p3h-emb-tbe-status'
+    );
+    assert.equal(docErr.getElementById('p3h-emb-tbe-refresh').disabled, false, 'Refresh must remain enabled on error');
+  }
 }

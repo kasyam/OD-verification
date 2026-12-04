@@ -28,6 +28,8 @@ import * as suite03 from './suites/03-re-helper-core.mjs';
 import * as suite04 from './suites/04-re-modal-harness.mjs';
 import * as suite05 from './suites/05-cache-swr-perf.mjs';
 import * as suite06 from './suites/06-embook-re-tbe.mjs';
+import * as suite07 from './suites/07-re-remarks.mjs';
+import * as suite08 from './suites/08-embook-prev-measurements.mjs';
 
 const profileMode = process.env.P3H_PROFILE_TESTS === '1';
 const totalStart = performance.now();
@@ -63,6 +65,8 @@ const suites = [
   ['04-re-modal-harness', suite04],
   ['05-cache-swr-perf', suite05],
   ['06-embook-re-tbe', suite06],
+  ['07-re-remarks', suite07],
+  ['08-embook-prev-measurements', suite08],
 ];
 
 for (const [name, suite] of suites) {

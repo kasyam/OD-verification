@@ -982,7 +982,14 @@ export async function run(ctx) {
     ]);
     assert.deepEqual(manifest.web_accessible_resources, [
       {
-        resources: ['register.js', 're-batch.js', 'embook-re-tbe.js', 'embook-extra-items.js'],
+        resources: [
+          'register.js',
+          're-batch.js',
+          're-remarks.js',
+          'embook-re-tbe.js',
+          'embook-extra-items.js',
+          'embook-prev-measurements.js',
+        ],
         matches: ['https://price3.kerala.gov.in/*'],
         use_dynamic_url: true,
       },
@@ -990,9 +997,11 @@ export async function run(ctx) {
 
     assert.equal(typeof overlay.ensureRegisterLoaded, 'function');
     assert.equal(typeof overlay.ensureReBatchLoaded, 'function');
+    assert.equal(typeof overlay.ensureReRemarksLoaded, 'function');
     assert.equal(typeof overlay.ensureEmbookReTbeLoaded, 'function');
     assert.equal(typeof globalThis.__P3H__.overlay.ensureRegisterLoaded, 'function');
     assert.equal(typeof globalThis.__P3H__.overlay.ensureReBatchLoaded, 'function');
+    assert.equal(typeof globalThis.__P3H__.overlay.ensureReRemarksLoaded, 'function');
     assert.equal(typeof globalThis.__P3H__.overlay.ensureEmbookReTbeLoaded, 'function');
 
     // J. Background Service Worker RPC origin & method allowlist enforcement in vm context
